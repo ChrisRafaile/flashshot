@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/core", "crates/platform", "crates/ui"]
+resolver = "2"
+
+[package]
+name = "flashshot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+flashshot-core = { path = "crates/core" }
+flashshot-platform = { path = "crates/platform" }
+flashshot-ui = { path = "crates/ui" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
