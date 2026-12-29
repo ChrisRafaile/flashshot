@@ -822,8 +822,10 @@ name = "flashshot-platform"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "ashpd",
  "flashshot-core",
  "image",
+ "pollster",
  "xcap",
 ]
 
