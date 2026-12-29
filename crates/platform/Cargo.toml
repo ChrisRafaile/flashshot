@@ -9,3 +9,7 @@ arboard = "3.7.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 xcap = { version = "0.11.0", features = ["wgc"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "screenshot"] }
+pollster = "1.0.3"
