@@ -40,3 +40,40 @@ jobs:
             target/release/flashshot.exe
           if-no-files-found: error
 
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashshot-Linux
+          path: dist/linux
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashshot-Windows
+          path: dist/windows
+      - name: Package binaries and checksums
+        run: |
+          mkdir -p release
+          cp dist/linux/flashshot release/flashshot-linux-x86_64
+          chmod +x release/flashshot-linux-x86_64
+          cp dist/windows/flashshot.exe release/flashshot-windows-x86_64.exe
+          cd release
+          sha256sum flashshot-linux-x86_64 flashshot-windows-x86_64.exe > SHA256SUMS.txt
+          ls -lh
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release/flashshot-linux-x86_64 \
+            release/flashshot-windows-x86_64.exe \
+            release/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "flashshot ${GITHUB_REF_NAME}" \
+            --notes "Release ${GITHUB_REF_NAME} for Linux (x86_64) and Windows 11 (x86_64). Verify downloads with SHA256SUMS.txt."

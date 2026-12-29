@@ -5,12 +5,19 @@ use flashshot_core::MonitorInfo;
 use image::RgbaImage;
 use std::borrow::Cow;
 use std::ffi::OsStr;
+use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Internal argument used to spawn a short-lived Wayland clipboard owner
+/// process that exits automatically once another client replaces the clipboard.
+pub const SERVE_CLIPBOARD_ARG: &str = "--serve-clipboard";
 
 /// Bounded duration to keep the X11 selection alive before handing off to
 /// `CLIPBOARD_MANAGER` on drop, avoiding indefinite hangs in one-shot mode.
 const X11_CLIPBOARD_HOLD_DURATION: Duration = Duration::from_millis(500);
+const CLIPBOARD_HEADER_LEN: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionKind {
@@ -97,7 +104,12 @@ fn capture_with_portal() -> Result<Vec<MonitorCapture>, String> {
 
     let path = portal_uri_to_path(response.uri().as_str())?;
     let image = image::open(&path)
-        .map_err(|error| format!("failed to read portal screenshot {}: {error}", path.display()))?
+        .map_err(|error| {
+            format!(
+                "failed to read portal screenshot {}: {error}",
+                path.display()
+            )
+        })?
         .to_rgba8();
 
     let info = MonitorInfo {
@@ -188,6 +200,86 @@ fn validate_clipboard_image(image: &RgbaImage) -> Result<(), String> {
     Ok(())
 }
 
+fn encode_clipboard_payload(image: &RgbaImage) -> Vec<u8> {
+    let raw = image.as_raw();
+    let mut payload = Vec::with_capacity(CLIPBOARD_HEADER_LEN + raw.len());
+    payload.extend_from_slice(&image.width().to_le_bytes());
+    payload.extend_from_slice(&image.height().to_le_bytes());
+    payload.extend_from_slice(raw);
+    payload
+}
+
+fn decode_clipboard_payload(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if payload.len() < CLIPBOARD_HEADER_LEN {
+        return Err("clipboard payload header is truncated".into());
+    }
+    let width = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    let height = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if width == 0 || height == 0 {
+        return Err("cannot serve empty image to clipboard".into());
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "clipboard image dimensions overflow".to_string())?;
+    let bytes = &payload[CLIPBOARD_HEADER_LEN..];
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "clipboard payload size mismatch: expected {expected_len} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    Ok((width, height, bytes.to_vec()))
+}
+
+fn spawn_wayland_clipboard_helper(image: &RgbaImage) -> Result<(), String> {
+    let exe =
+        std::env::current_exe().map_err(|error| format!("failed to locate executable: {error}"))?;
+    let payload = encode_clipboard_payload(image);
+    let mut child = Command::new(exe)
+        .arg(SERVE_CLIPBOARD_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("failed to spawn clipboard helper: {error}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(&payload)
+            .map_err(|error| format!("failed to send image to clipboard helper: {error}"))?;
+        drop(stdin);
+    } else {
+        return Err("clipboard helper stdin unavailable".into());
+    }
+    Ok(())
+}
+
+/// Serves an RGBA image received on stdin to the Wayland clipboard until
+/// another client takes ownership, then exits automatically.
+pub fn serve_clipboard_from_stdin() -> Result<(), String> {
+    let mut payload = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut payload)
+        .map_err(|error| format!("failed to read clipboard payload: {error}"))?;
+    let (width, height, bytes) = decode_clipboard_payload(&payload)?;
+
+    let mut clipboard =
+        Clipboard::new().map_err(|error| format!("failed to open clipboard: {error}"))?;
+    let data = ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: Cow::Owned(bytes),
+    };
+
+    // Blocks until another clipboard owner replaces this offer, then exits cleanly.
+    clipboard
+        .set()
+        .wait()
+        .image(data)
+        .map_err(|error| format!("failed to serve image to Wayland clipboard: {error}"))
+}
+
 #[derive(Default)]
 pub struct SystemClipboard;
 
@@ -202,28 +294,42 @@ impl ClipboardBackend for SystemClipboard {
             );
         }
 
-        let mut clipboard =
-            Clipboard::new().map_err(|error| format!("failed to open clipboard: {error}"))?;
-        let data = ImageData {
-            width: image.width() as usize,
-            height: image.height() as usize,
-            bytes: Cow::Borrowed(image.as_raw()),
-        };
-
-        // On Wayland, arboard uses wl-clipboard-rs (wayland-data-control) when
-        // available and falls back to X11 automatically. Avoid WaitConfig::Forever
-        // so one-shot execution never hangs. On X11, hold the selection briefly
-        // before Drop triggers the CLIPBOARD_MANAGER SAVE_TARGETS handover.
+        // On Wayland, spawn a short-lived helper process that owns the offer
+        // via wl-clipboard-rs (wayland-data-control) until another app claims
+        // the clipboard, falling back to an inline set if spawning fails.
+        // On X11, hold the selection briefly before Drop triggers the
+        // CLIPBOARD_MANAGER SAVE_TARGETS handover.
         match session {
-            SessionKind::Wayland => clipboard
-                .set()
-                .image(data)
-                .map_err(|error| format!("failed to copy image to Wayland clipboard: {error}")),
-            SessionKind::X11 => clipboard
-                .set()
-                .wait_until(Instant::now() + X11_CLIPBOARD_HOLD_DURATION)
-                .image(data)
-                .map_err(|error| format!("failed to copy image to X11 clipboard: {error}")),
+            SessionKind::Wayland => {
+                if spawn_wayland_clipboard_helper(image).is_ok() {
+                    return Ok(());
+                }
+                let mut clipboard = Clipboard::new()
+                    .map_err(|error| format!("failed to open clipboard: {error}"))?;
+                let data = ImageData {
+                    width: image.width() as usize,
+                    height: image.height() as usize,
+                    bytes: Cow::Borrowed(image.as_raw()),
+                };
+                clipboard
+                    .set()
+                    .image(data)
+                    .map_err(|error| format!("failed to copy image to Wayland clipboard: {error}"))
+            }
+            SessionKind::X11 => {
+                let mut clipboard = Clipboard::new()
+                    .map_err(|error| format!("failed to open clipboard: {error}"))?;
+                let data = ImageData {
+                    width: image.width() as usize,
+                    height: image.height() as usize,
+                    bytes: Cow::Borrowed(image.as_raw()),
+                };
+                clipboard
+                    .set()
+                    .wait_until(Instant::now() + X11_CLIPBOARD_HOLD_DURATION)
+                    .image(data)
+                    .map_err(|error| format!("failed to copy image to X11 clipboard: {error}"))
+            }
             SessionKind::Unknown => unreachable!("handled above"),
         }
     }
@@ -259,8 +365,7 @@ mod tests {
 
     #[test]
     fn prefers_wayland_when_both_env_vars_are_set() {
-        let session =
-            SessionKind::from_env(Some(OsStr::new("wayland-0")), Some(OsStr::new(":0")));
+        let session = SessionKind::from_env(Some(OsStr::new("wayland-0")), Some(OsStr::new(":0")));
         assert_eq!(session, SessionKind::Wayland);
     }
 
@@ -401,5 +506,36 @@ mod tests {
         assert!(validate_clipboard_image(&RgbaImage::new(0, 10)).is_err());
         assert!(validate_clipboard_image(&RgbaImage::new(10, 0)).is_err());
         assert!(validate_clipboard_image(&RgbaImage::new(4, 4)).is_ok());
+    }
+
+    #[test]
+    fn roundtrips_clipboard_payload() {
+        let mut image = RgbaImage::new(2, 1);
+        image.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        image.put_pixel(1, 0, image::Rgba([40, 50, 60, 200]));
+
+        let encoded = encode_clipboard_payload(&image);
+        let (width, height, bytes) = decode_clipboard_payload(&encoded).expect("valid payload");
+
+        assert_eq!(width, 2);
+        assert_eq!(height, 1);
+        assert_eq!(bytes, image.as_raw().as_slice());
+    }
+
+    #[test]
+    fn rejects_invalid_clipboard_payloads() {
+        assert!(decode_clipboard_payload(&[]).is_err());
+        assert!(decode_clipboard_payload(&[1, 0, 0, 0]).is_err());
+
+        let mut empty_dim = Vec::new();
+        empty_dim.extend_from_slice(&0u32.to_le_bytes());
+        empty_dim.extend_from_slice(&2u32.to_le_bytes());
+        assert!(decode_clipboard_payload(&empty_dim).is_err());
+
+        let mut wrong_len = Vec::new();
+        wrong_len.extend_from_slice(&2u32.to_le_bytes());
+        wrong_len.extend_from_slice(&2u32.to_le_bytes());
+        wrong_len.extend_from_slice(&[0u8; 4]);
+        assert!(decode_clipboard_payload(&wrong_len).is_err());
     }
 }

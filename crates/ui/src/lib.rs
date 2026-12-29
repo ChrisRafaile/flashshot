@@ -12,12 +12,14 @@ const COLOR_PRESETS: [[u8; 4]; 6] = [
     [0, 0, 0, 255],
 ];
 
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 const CENSOR_COLOR: [u8; 4] = [0, 0, 0, 255];
 const SELECTION_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(96, 165, 250);
 const DIM_OVERLAY_COLOR: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 110);
 const TOOLBAR_MARGIN: f32 = 8.0;
 const EDGE_PADDING: f32 = 8.0;
-const OUTPUT_FILENAME: &str = "flashshot.png";
 
 #[derive(Clone, Debug, PartialEq)]
 struct StyledAnnotation {
@@ -129,7 +131,8 @@ fn dimension_badge_pos(
     badge_size: egui::Vec2,
     viewport: egui::Rect,
 ) -> egui::Pos2 {
-    let max_x = (viewport.right() - badge_size.x - EDGE_PADDING).max(viewport.left() + EDGE_PADDING);
+    let max_x =
+        (viewport.right() - badge_size.x - EDGE_PADDING).max(viewport.left() + EDGE_PADDING);
     let x = sel_rect.left().clamp(viewport.left() + EDGE_PADDING, max_x);
     let above_y = sel_rect.top() - badge_size.y - 6.0;
     let y = if above_y >= viewport.top() + EDGE_PADDING {
@@ -323,10 +326,11 @@ impl Overlay {
     fn finish(&mut self, ctx: &egui::Context, save: bool) {
         let exported = self.export_image();
         let result = if save {
+            let output_path = default_output_path();
             exported
-                .save(OUTPUT_FILENAME)
+                .save(&output_path)
                 .map_err(|error| format!("Save failed: {error}"))
-                .map(|()| format!("Saved {OUTPUT_FILENAME}"))
+                .map(|()| format!("Saved {}", output_path.display()))
         } else {
             self.clipboard
                 .copy_image(&exported)
@@ -483,8 +487,10 @@ impl Overlay {
                                     preset[0], preset[1], preset[2], preset[3],
                                 );
                                 let is_active = self.active_color == preset;
-                                let (rect, resp) = ui
-                                    .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0),
+                                    egui::Sense::click(),
+                                );
                                 ui.painter().circle_filled(rect.center(), 6.5, swatch);
                                 if is_active {
                                     ui.painter().circle_stroke(
@@ -520,11 +526,7 @@ impl Overlay {
 
                             ui.separator();
 
-                            if ui
-                                .button("Copy")
-                                .on_hover_text("Enter / Ctrl+C")
-                                .clicked()
-                            {
+                            if ui.button("Copy").on_hover_text("Enter / Ctrl+C").clicked() {
                                 self.finish(ctx, false);
                             }
                             if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
@@ -687,8 +689,7 @@ impl eframe::App for Overlay {
 
 fn paint_dimmed_surround(painter: &egui::Painter, viewport: egui::Rect, sel: egui::Rect) {
     let top = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), sel.top()));
-    let bottom =
-        egui::Rect::from_min_max(egui::pos2(viewport.left(), sel.bottom()), viewport.max);
+    let bottom = egui::Rect::from_min_max(egui::pos2(viewport.left(), sel.bottom()), viewport.max);
     let left = egui::Rect::from_min_max(
         egui::pos2(viewport.left(), sel.top()),
         egui::pos2(sel.left(), sel.bottom()),
@@ -765,7 +766,10 @@ fn paint_annotation(
             painter.rect_stroke(
                 r,
                 0.0,
-                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 120),
+                ),
                 egui::StrokeKind::Inside,
             );
         }
@@ -948,6 +952,81 @@ fn draw_thick_line(
     }
 }
 
+fn format_timestamp_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn resolve_pictures_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = std::env::var_os("XDG_PICTURES_DIR") {
+            let path = PathBuf::from(dir);
+            if !path.as_os_str().is_empty() && path.is_dir() {
+                return path;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let pictures = PathBuf::from(home).join("Pictures");
+            if pictures.is_dir() {
+                return pictures;
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let pictures = PathBuf::from(profile).join("Pictures");
+            if pictures.is_dir() {
+                return pictures;
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn unique_output_path(dir: &Path, stem: &str) -> PathBuf {
+    let candidate = dir.join(format!("{stem}.png"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for index in 1.. {
+        let next = dir.join(format!("{stem}-{index}.png"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn default_output_path() -> PathBuf {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let stem = format!("flashshot-{}", format_timestamp_utc(unix_secs));
+    unique_output_path(&resolve_pictures_dir(), &stem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1068,7 +1147,8 @@ mod tests {
         assert_eq!(*exported.get_pixel(30, 10), image::Rgba(blue));
         // Arrowhead wing should also be drawn near tip (50, 10)
         assert_eq!(*exported.get_pixel(50, 10), image::Rgba(blue));
-        let has_wing_pixel = (35..50).any(|px| (3..9).any(|py| *exported.get_pixel(px, py) == image::Rgba(blue)));
+        let has_wing_pixel =
+            (35..50).any(|px| (3..9).any(|py| *exported.get_pixel(px, py) == image::Rgba(blue)));
         assert!(has_wing_pixel, "expected arrowhead wing pixels above shaft");
     }
 
@@ -1130,5 +1210,28 @@ mod tests {
         assert_eq!(overlay.annotations.len(), 1);
         assert!(overlay.undo());
         assert!(overlay.annotations.is_empty());
+    }
+
+    #[test]
+    fn formats_utc_timestamps_accurately() {
+        assert_eq!(format_timestamp_utc(0), "19700101-000000");
+        assert_eq!(format_timestamp_utc(1_709_251_199), "20240229-235959");
+        assert_eq!(format_timestamp_utc(1_798_587_061), "20261229-233101");
+    }
+
+    #[test]
+    fn unique_output_path_appends_suffix_on_collision() {
+        let dir = std::env::temp_dir().join(format!("flashshot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let first = unique_output_path(&dir, "flashshot-20261229-233101");
+        assert_eq!(first, dir.join("flashshot-20261229-233101.png"));
+        std::fs::write(&first, b"").expect("create collision file");
+
+        let second = unique_output_path(&dir, "flashshot-20261229-233101");
+        assert_eq!(second, dir.join("flashshot-20261229-233101-1.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

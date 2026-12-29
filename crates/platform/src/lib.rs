@@ -20,7 +20,9 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{capture_monitors, SystemClipboard};
+pub use linux::{
+    capture_monitors, serve_clipboard_from_stdin, SystemClipboard, SERVE_CLIPBOARD_ARG,
+};
 #[cfg(target_os = "windows")]
 pub use windows::{capture_monitors, SystemClipboard};
 

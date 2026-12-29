@@ -1,25 +1,50 @@
 # flashshot
 
-Flashshot is a minimal, one-shot screenshot and annotation app for Linux (Wayland/X11) and Windows. It starts only when requested and exits after a capture, with no resident background process.
+Flashshot is a minimal, one-shot screenshot and annotation tool for Linux (Wayland/X11) and Windows 11. It runs only when invoked and exits immediately after completing or canceling a capture, with no resident background daemon.
 
 ## Usage
 
-Run `flashshot` or `flashshot capture` to open the fullscreen capture overlay. Drag to select a region, then use the toolbar to choose selection, arrow, rectangle, text, pixelate, or censor tools.
+```sh
+flashshot            # Start capture overlay
+flashshot capture    # Same as above
+flashshot --help     # Show help and shortcuts
+flashshot --version  # Show version
+```
 
-- `Enter` or `Ctrl+C`: copy the selected region (or the full desktop) and exit.
-- `Ctrl+S`: save the selected region (or full desktop) as `flashshot.png` in the current directory and exit.
+Drag to select a region, then use the floating toolbar for Select, Arrow, Rectangle, Text, Pixelate, Censor, color swatches/picker, Undo, Copy, Save, and Cancel.
+
+### Keyboard shortcuts
+
+- `Enter` or `Ctrl+C`: copy the selected region (or full desktop) to the clipboard and exit.
+- `Ctrl+S`: save as `flashshot-YYYYMMDD-HHMMSS.png` in your Pictures folder (or current directory if unavailable) and exit.
+- `Ctrl+Z`: undo the last annotation.
 - `Esc`: cancel and exit.
 
-Linux Wayland screen capture is provided through the desktop's XDG ScreenCast portal; the portal may ask you to select/authorize a display. X11 capture is supported as a fallback. Windows capture uses XCap and supports monitor enumeration and DPI-scaled displays.
+## Binding to PrintScreen
+
+### CachyOS / Linux (Wayland & X11)
+
+Place the `flashshot-linux-x86_64` binary in `~/.local/bin/flashshot` and make it executable (`chmod +x ~/.local/bin/flashshot`).
+
+- **KDE Plasma (Wayland/X11)**: System Settings → Keyboard → Shortcuts → Add New → Command or Script → command `~/.local/bin/flashshot`, trigger `Print`.
+- **Hyprland**: add `bind = , Print, exec, ~/.local/bin/flashshot` to `~/.config/hypr/hyprland.conf`.
+- **Sway**: add `bindsym Print exec ~/.local/bin/flashshot` to `~/.config/sway/config`.
+- **X11 (generic)**: bind `Print` to `~/.local/bin/flashshot` in your desktop environment or `xbindkeys`.
+
+On Wayland, screen capture uses `xdg-desktop-portal` with automatic fallback to X11. Clipboard copies spawn a short-lived internal helper only when needed so pasted images remain available after the overlay exits, then the helper terminates automatically once another app replaces the clipboard.
+
+### Windows 11
+
+Download `flashshot-windows-x86_64.exe` (which includes a `PerMonitorV2` DPI awareness manifest for mixed-DPI multi-monitor setups) and run it directly, or pin a shortcut / PowerToys Keyboard Manager mapping to launch it with `PrintScreen`.
 
 ## Build
 
-Install Rust 2021 or newer. On Linux, install the system development libraries required by winit/eframe, PipeWire, and XCap (`libxkbcommon-dev`, `libwayland-dev`, `libpipewire-0.3-dev`, and `pkg-config` on Ubuntu).
+Requires Rust (edition 2021+). On Linux, install the development libraries needed by winit/eframe, PipeWire, and XCap (`libxkbcommon-dev`, `libwayland-dev`, `libpipewire-0.3-dev`, `libxcb1-dev`, and `pkg-config` on Ubuntu/Debian).
 
 ```sh
-cargo check --workspace
 cargo test --workspace
+cargo clippy --workspace --all-targets
 cargo build --release
 ```
 
-The release profile optimizes for a compact binary. CI builds and tests on Ubuntu and Windows and publishes the release executable as a downloadable artifact.
+The release profile optimizes for compact binary size and speed (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
