@@ -47,6 +47,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - name: Download Linux artifact
         uses: actions/download-artifact@v4
         with:
@@ -57,14 +58,16 @@ jobs:
         with:
           name: flashshot-Windows
           path: dist/windows
-      - name: Package binaries and checksums
+      - name: Package binaries, desktop assets, and checksums
         run: |
           mkdir -p release
           cp dist/linux/flashshot release/flashshot-linux-x86_64
           chmod +x release/flashshot-linux-x86_64
           cp dist/windows/flashshot.exe release/flashshot-windows-x86_64.exe
+          cp assets/flashshot.svg release/flashshot.svg
+          cp assets/flashshot.desktop release/flashshot.desktop
           cd release
-          sha256sum flashshot-linux-x86_64 flashshot-windows-x86_64.exe > SHA256SUMS.txt
+          sha256sum flashshot-linux-x86_64 flashshot-windows-x86_64.exe flashshot.svg flashshot.desktop > SHA256SUMS.txt
           ls -lh
       - name: Publish GitHub Release
         env:
@@ -73,6 +76,8 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             release/flashshot-linux-x86_64 \
             release/flashshot-windows-x86_64.exe \
+            release/flashshot.svg \
+            release/flashshot.desktop \
             release/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "flashshot ${GITHUB_REF_NAME}" \

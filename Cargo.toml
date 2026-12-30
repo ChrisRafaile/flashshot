@@ -12,6 +12,9 @@ flashshot-core = { path = "crates/core" }
 flashshot-platform = { path = "crates/platform" }
 flashshot-ui = { path = "crates/ui" }
 
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
 [profile.release]
 opt-level = "z"
 lto = true
