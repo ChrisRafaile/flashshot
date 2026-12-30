@@ -72,6 +72,10 @@ pub struct Strings {
     pub undo_tooltip: &'static str,
     pub redo: &'static str,
     pub redo_tooltip: &'static str,
+    pub pin: &'static str,
+    pub pin_tooltip: &'static str,
+    pub copy_path: &'static str,
+    pub copy_path_tooltip: &'static str,
     pub lang_tooltip: &'static str,
     pub copy: &'static str,
     pub copy_tooltip: &'static str,
@@ -83,6 +87,10 @@ pub struct Strings {
     pub status_copy_failed: &'static str,
     pub status_saved: &'static str,
     pub status_save_failed: &'static str,
+    pub status_copied_color: &'static str,
+    pub status_copied_path: &'static str,
+    pub status_copy_text_failed: &'static str,
+    pub pinned_hint: &'static str,
     pub cli_usage: &'static str,
     pub cli_no_displays: &'static str,
     pub cli_overlay_failed: &'static str,
@@ -115,6 +123,10 @@ pub fn strings(lang: Lang) -> Strings {
             undo_tooltip: "Undo (Ctrl+Z)",
             redo: "Redo",
             redo_tooltip: "Redo (Ctrl+Y / Ctrl+Shift+Z)",
+            pin: "Pin",
+            pin_tooltip: "Pin selection to screen (P)",
+            copy_path: "Path",
+            copy_path_tooltip: "Save PNG & copy path (Ctrl+Shift+C)",
             lang_tooltip: "Switch language (EN / ES)",
             copy: "Copy",
             copy_tooltip: "Enter / Ctrl+C",
@@ -126,6 +138,10 @@ pub fn strings(lang: Lang) -> Strings {
             status_copy_failed: "Copy failed",
             status_saved: "Saved",
             status_save_failed: "Save failed",
+            status_copied_color: "Copied",
+            status_copied_path: "Saved & copied path",
+            status_copy_text_failed: "Could not copy text",
+            pinned_hint: "Drag to move · Esc to close",
             cli_usage: "Usage: flashshot [capture | --lang es|en | --help | --version]",
             cli_no_displays: "No displays were found.",
             cli_overlay_failed: "Could not open capture overlay",
@@ -146,6 +162,9 @@ OPTIONS:
 SHORTCUTS:
     Enter, Ctrl+C            Copy selection (or full desktop) and exit
     Ctrl+S                   Save timestamped PNG to Pictures (or current directory) and exit
+    Ctrl+Shift+C             Save timestamped PNG and copy file path
+    H, Shift+C               Copy hovered pixel #HEX color
+    P                        Pin selection to a borderless always-on-top window
     Ctrl+Z                   Undo last annotation
     Ctrl+Y, Ctrl+Shift+Z     Redo undone annotation
     Esc                      Cancel and exit",
@@ -172,6 +191,10 @@ SHORTCUTS:
             undo_tooltip: "Deshacer (Ctrl+Z)",
             redo: "Rehacer",
             redo_tooltip: "Rehacer (Ctrl+Y / Ctrl+Shift+Z)",
+            pin: "Fijar",
+            pin_tooltip: "Fijar seleccion en pantalla (P)",
+            copy_path: "Ruta",
+            copy_path_tooltip: "Guardar PNG y copiar ruta (Ctrl+Shift+C)",
             lang_tooltip: "Cambiar idioma (ES / EN)",
             copy: "Copiar",
             copy_tooltip: "Enter / Ctrl+C",
@@ -183,6 +206,10 @@ SHORTCUTS:
             status_copy_failed: "Error al copiar",
             status_saved: "Guardado",
             status_save_failed: "Error al guardar",
+            status_copied_color: "Copiado",
+            status_copied_path: "Guardado y ruta copiada",
+            status_copy_text_failed: "No se pudo copiar texto",
+            pinned_hint: "Arrastra para mover · Esc para cerrar",
             cli_usage: "Uso: flashshot [capture | --lang es|en | --help | --version]",
             cli_no_displays: "No se encontraron pantallas.",
             cli_overlay_failed: "No se pudo abrir la interfaz de captura",
@@ -203,6 +230,9 @@ OPCIONES:
 ATAJOS:
     Enter, Ctrl+C            Copia la seleccion (o todo el escritorio) y sale
     Ctrl+S                   Guarda un PNG con marca de tiempo en Imagenes y sale
+    Ctrl+Shift+C             Guarda un PNG con marca de tiempo y copia su ruta
+    H, Shift+C               Copia el color #HEX del pixel bajo el cursor
+    P                        Fija la seleccion en una ventana sin bordes siempre visible
     Ctrl+Z                   Deshace la ultima anotacion
     Ctrl+Y, Ctrl+Shift+Z     Rehace la anotacion deshecha
     Esc                      Cancela y sale",

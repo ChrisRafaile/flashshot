@@ -24,10 +24,20 @@ const SELECTION_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(96, 165, 2
 const DIM_OVERLAY_COLOR: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 110);
 const TOOLBAR_MARGIN: f32 = 8.0;
 const EDGE_PADDING: f32 = 8.0;
+const HANDLE_SIZE: f32 = 7.0;
+const HANDLE_HIT_RADIUS_PX: f32 = 10.0;
+const ANNOTATION_HIT_TOLERANCE_PX: f32 = 8.0;
+const LOUPE_GRID: i32 = 15;
+const LOUPE_ZOOM: f32 = 4.0;
 const DEFAULT_THICKNESS: f32 = 3.0;
 const MIN_THICKNESS: f32 = 1.0;
 const MAX_THICKNESS: f32 = 24.0;
 const FREEHAND_MIN_DIST_SQ: f32 = 2.25;
+
+// Integration hook: replace body with `clipboard.copy_text(text)` once ClipboardBackend::copy_text lands.
+fn copy_text_via_os(_text: &str) -> Result<(), String> {
+    Err("text clipboard hook pending platform merge".into())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct StyledAnnotation {
@@ -37,9 +47,32 @@ struct StyledAnnotation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DragMode {
+    NewSelection { start: (f32, f32) },
+    ResizeSelection { handle: ResizeHandle },
+    MoveAnnotation { index: usize, last_pt: (f32, f32) },
+    DrawAnnotation { start: (f32, f32) },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShortcutAction {
     Cancel,
     Copy,
+    CopyPath,
+    CopyColor,
+    Pin,
     Save,
     Undo,
     Redo,
@@ -157,6 +190,213 @@ fn format_dimensions(width: u32, height: u32) -> String {
     format!("{width}x{height}")
 }
 
+fn format_hex_rgb(rgba: [u8; 4]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgba[0], rgba[1], rgba[2])
+}
+
+fn handle_positions(sel: CaptureRegion) -> [(ResizeHandle, (f32, f32)); 8] {
+    let x0 = sel.x;
+    let y0 = sel.y;
+    let x1 = sel.x + sel.width;
+    let y1 = sel.y + sel.height;
+    let xm = x0 + sel.width * 0.5;
+    let ym = y0 + sel.height * 0.5;
+    [
+        (ResizeHandle::TopLeft, (x0, y0)),
+        (ResizeHandle::Top, (xm, y0)),
+        (ResizeHandle::TopRight, (x1, y0)),
+        (ResizeHandle::Right, (x1, ym)),
+        (ResizeHandle::BottomRight, (x1, y1)),
+        (ResizeHandle::Bottom, (xm, y1)),
+        (ResizeHandle::BottomLeft, (x0, y1)),
+        (ResizeHandle::Left, (x0, ym)),
+    ]
+}
+
+fn hit_test_resize_handle(
+    pt: (f32, f32),
+    sel: CaptureRegion,
+    tolerance: f32,
+) -> Option<ResizeHandle> {
+    let tol_sq = tolerance * tolerance;
+    handle_positions(sel).into_iter().find_map(|(handle, pos)| {
+        let dx = pt.0 - pos.0;
+        let dy = pt.1 - pos.1;
+        if dx * dx + dy * dy <= tol_sq {
+            Some(handle)
+        } else {
+            None
+        }
+    })
+}
+
+fn apply_resize_handle(
+    sel: CaptureRegion,
+    handle: ResizeHandle,
+    pt: (f32, f32),
+    img_w: f32,
+    img_h: f32,
+) -> CaptureRegion {
+    let mut x0 = sel.x;
+    let mut y0 = sel.y;
+    let mut x1 = sel.x + sel.width;
+    let mut y1 = sel.y + sel.height;
+    let cx = pt.0.clamp(0.0, img_w);
+    let cy = pt.1.clamp(0.0, img_h);
+    match handle {
+        ResizeHandle::TopLeft => {
+            x0 = cx;
+            y0 = cy;
+        }
+        ResizeHandle::Top => {
+            y0 = cy;
+        }
+        ResizeHandle::TopRight => {
+            x1 = cx;
+            y0 = cy;
+        }
+        ResizeHandle::Right => {
+            x1 = cx;
+        }
+        ResizeHandle::BottomRight => {
+            x1 = cx;
+            y1 = cy;
+        }
+        ResizeHandle::Bottom => {
+            y1 = cy;
+        }
+        ResizeHandle::BottomLeft => {
+            x0 = cx;
+            y1 = cy;
+        }
+        ResizeHandle::Left => {
+            x0 = cx;
+        }
+    }
+    let left = x0.min(x1);
+    let right = x0.max(x1);
+    let top = y0.min(y1);
+    let bottom = y0.max(y1);
+    CaptureRegion {
+        x: left,
+        y: top,
+        width: (right - left).max(1.0).min((img_w - left).max(1.0)),
+        height: (bottom - top).max(1.0).min((img_h - top).max(1.0)),
+    }
+}
+
+fn resize_cursor_icon(handle: ResizeHandle) -> egui::CursorIcon {
+    match handle {
+        ResizeHandle::TopLeft | ResizeHandle::BottomRight => egui::CursorIcon::ResizeNwSe,
+        ResizeHandle::TopRight | ResizeHandle::BottomLeft => egui::CursorIcon::ResizeNeSw,
+        ResizeHandle::Top | ResizeHandle::Bottom => egui::CursorIcon::ResizeVertical,
+        ResizeHandle::Left | ResizeHandle::Right => egui::CursorIcon::ResizeHorizontal,
+    }
+}
+
+fn point_to_segment_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= f32::EPSILON {
+        return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
+    }
+    let t = (((p.0 - a.0) * abx + (p.1 - a.1) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * abx;
+    let proj_y = a.1 + t * aby;
+    ((p.0 - proj_x).powi(2) + (p.1 - proj_y).powi(2)).sqrt()
+}
+
+fn point_in_region(p: (f32, f32), region: CaptureRegion, pad: f32) -> bool {
+    p.0 >= region.x - pad
+        && p.0 <= region.x + region.width + pad
+        && p.1 >= region.y - pad
+        && p.1 <= region.y + region.height + pad
+}
+
+fn hit_test_annotation(styled: &StyledAnnotation, pt: (f32, f32), tolerance: f32) -> bool {
+    match &styled.annotation {
+        Annotation::Arrow { from, to } => {
+            point_to_segment_dist(pt, *from, *to) <= tolerance + styled.thickness
+        }
+        Annotation::Rectangle(r) => {
+            let x0 = r.x;
+            let y0 = r.y;
+            let x1 = r.x + r.width;
+            let y1 = r.y + r.height;
+            let tol = tolerance + styled.thickness * 0.5;
+            point_to_segment_dist(pt, (x0, y0), (x1, y0)) <= tol
+                || point_to_segment_dist(pt, (x1, y0), (x1, y1)) <= tol
+                || point_to_segment_dist(pt, (x1, y1), (x0, y1)) <= tol
+                || point_to_segment_dist(pt, (x0, y1), (x0, y0)) <= tol
+        }
+        Annotation::Ellipse(r) => {
+            let rx = (r.width * 0.5).max(1.0);
+            let ry = (r.height * 0.5).max(1.0);
+            let cx = r.x + rx;
+            let cy = r.y + ry;
+            let norm = (((pt.0 - cx) / rx).powi(2) + ((pt.1 - cy) / ry).powi(2)).sqrt();
+            let avg_r = (rx + ry) * 0.5;
+            (norm - 1.0).abs() * avg_r <= tolerance + styled.thickness
+        }
+        Annotation::Text { at, text } => {
+            let width = (text.chars().count().max(1) as f32) * 18.0;
+            let height = 24.0;
+            point_in_region(
+                pt,
+                CaptureRegion {
+                    x: at.0,
+                    y: at.1,
+                    width,
+                    height,
+                },
+                tolerance,
+            )
+        }
+        Annotation::Pen { points } => {
+            let tol = tolerance + styled.thickness * 0.5;
+            if points.len() == 1 {
+                point_to_segment_dist(pt, points[0], points[0]) <= tol
+            } else {
+                points
+                    .windows(2)
+                    .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
+            }
+        }
+        Annotation::Highlighter { points } => {
+            let tol = tolerance + highlighter_width(styled.thickness) * 0.5;
+            if points.len() == 1 {
+                point_to_segment_dist(pt, points[0], points[0]) <= tol
+            } else {
+                points
+                    .windows(2)
+                    .any(|w| point_to_segment_dist(pt, w[0], w[1]) <= tol)
+            }
+        }
+        Annotation::Step { at, .. } => {
+            let dx = pt.0 - at.0;
+            let dy = pt.1 - at.1;
+            let r = step_radius(styled.thickness) + tolerance;
+            dx * dx + dy * dy <= r * r
+        }
+        Annotation::Pixelate(r) | Annotation::Blur(r) | Annotation::Censor(r) => {
+            point_in_region(pt, *r, tolerance)
+        }
+    }
+}
+
+fn find_topmost_annotation(
+    annotations: &[StyledAnnotation],
+    pt: (f32, f32),
+    tolerance: f32,
+) -> Option<usize> {
+    annotations
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, ann)| hit_test_annotation(ann, pt, tolerance).then_some(idx))
+}
+
 fn dimension_badge_pos(
     sel_rect: egui::Rect,
     badge_size: egui::Vec2,
@@ -210,6 +450,8 @@ fn resolve_shortcut(
     s: bool,
     z: bool,
     y: bool,
+    h: bool,
+    p: bool,
     wants_keyboard: bool,
 ) -> Option<ShortcutAction> {
     if escape {
@@ -221,12 +463,18 @@ fn resolve_shortcut(
     if wants_keyboard {
         return None;
     }
-    if enter || (ctrl && c) {
+    if ctrl && shift && c {
+        Some(ShortcutAction::CopyPath)
+    } else if enter || (ctrl && c) {
         Some(ShortcutAction::Copy)
     } else if ctrl && (y || (shift && z)) {
         Some(ShortcutAction::Redo)
     } else if ctrl && z {
         Some(ShortcutAction::Undo)
+    } else if h || (shift && c) {
+        Some(ShortcutAction::CopyColor)
+    } else if p {
+        Some(ShortcutAction::Pin)
     } else {
         None
     }
@@ -368,14 +616,16 @@ struct Overlay {
     active_color: [u8; 4],
     thickness: f32,
     selection: Option<CaptureRegion>,
-    drag_start: Option<(f32, f32)>,
+    drag_mode: Option<DragMode>,
     drag_current: Option<(f32, f32)>,
+    hover_pixel: Option<(u32, u32)>,
     freehand_points: Vec<(f32, f32)>,
     annotations: Vec<StyledAnnotation>,
     redo_stack: Vec<StyledAnnotation>,
     text_input: String,
     clipboard: SystemClipboard,
     toolbar_size: egui::Vec2,
+    pinned: bool,
     finished: bool,
     status: Option<String>,
 }
@@ -395,14 +645,16 @@ impl Overlay {
             active_color: COLOR_PRESETS[0],
             thickness: DEFAULT_THICKNESS,
             selection: None,
-            drag_start: None,
+            drag_mode: None,
             drag_current: None,
+            hover_pixel: None,
             freehand_points: Vec::new(),
             annotations: Vec::new(),
             redo_stack: Vec::new(),
             text_input: strings(lang).default_text.into(),
             clipboard: SystemClipboard,
             toolbar_size: egui::vec2(640.0, 68.0),
+            pinned: false,
             finished: false,
             status: None,
         }
@@ -452,14 +704,90 @@ impl Overlay {
         self.redo_stack.shrink_to_fit();
         self.freehand_points.clear();
         self.freehand_points.shrink_to_fit();
-        self.drag_start = None;
+        self.drag_mode = None;
         self.drag_current = None;
+        self.hover_pixel = None;
         self.finished = true;
     }
 
     fn cancel(&mut self, ctx: &egui::Context) {
         self.release_resources();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn pin_selection(&mut self, ctx: &egui::Context) {
+        let cropped = self.export_image();
+        let (pw, ph) = cropped.dimensions();
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let logical_w = (pw as f32 / ppp).max(64.0);
+        let logical_h = (ph as f32 / ppp).max(64.0);
+        self.image = cropped;
+        self.texture = None;
+        self.selection = None;
+        self.annotations.clear();
+        self.annotations.shrink_to_fit();
+        self.redo_stack.clear();
+        self.redo_stack.shrink_to_fit();
+        self.freehand_points.clear();
+        self.freehand_points.shrink_to_fit();
+        self.drag_mode = None;
+        self.drag_current = None;
+        self.hover_pixel = None;
+        self.status = None;
+        self.pinned = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            logical_w, logical_h,
+        )));
+    }
+
+    fn copy_hovered_color(&mut self) {
+        let s = strings(self.lang);
+        let Some((px, py)) = self.hover_pixel else {
+            return;
+        };
+        if px >= self.image.width() || py >= self.image.height() {
+            return;
+        }
+        let rgba = self.image.get_pixel(px, py).0;
+        let hex = format_hex_rgb(rgba);
+        match copy_text_via_os(&hex) {
+            Ok(()) => self.status = Some(format!("{} {hex}", s.status_copied_color)),
+            Err(_) => self.status = Some(format!("{}: {hex}", s.status_copy_text_failed)),
+        }
+    }
+
+    fn finish_copy_path(&mut self, ctx: &egui::Context) {
+        let s = strings(self.lang);
+        let exported = self.export_image();
+        let output_path = default_output_path();
+        let save_result = exported.save(&output_path);
+        drop(exported);
+        match save_result {
+            Ok(()) => {
+                let path_str = output_path.to_string_lossy().to_string();
+                match copy_text_via_os(&path_str) {
+                    Ok(()) => {
+                        self.status = Some(format!("{} {path_str}", s.status_copied_path));
+                        self.release_resources();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(_) => {
+                        self.status = Some(format!("{} {path_str}", s.status_saved));
+                    }
+                }
+            }
+            Err(error) => {
+                self.status = Some(format!("{}: {error}", s.status_save_failed));
+            }
+        }
     }
 
     fn finish(&mut self, ctx: &egui::Context, save: bool) {
@@ -516,19 +844,29 @@ impl Overlay {
         egui::Rect::from_min_max(min, max)
     }
 
+    fn image_tolerance(&self, rect: egui::Rect, screen_px: f32) -> f32 {
+        if rect.width() <= 0.0 {
+            return screen_px;
+        }
+        screen_px * (self.image.width() as f32 / rect.width()).max(0.1)
+    }
+
     fn active_selection_preview(&self) -> Option<CaptureRegion> {
-        if self.tool == Tool::Select {
-            if let (Some(start), Some(current)) = (self.drag_start, self.drag_current) {
-                return Some(CaptureRegion::from_points(start, current));
-            }
+        if let (Some(DragMode::NewSelection { start }), Some(current)) =
+            (&self.drag_mode, self.drag_current)
+        {
+            return Some(CaptureRegion::from_points(*start, current));
         }
         self.selection
     }
 
     fn active_annotation_preview(&self) -> Option<StyledAnnotation> {
-        let (Some(start), Some(current)) = (self.drag_start, self.drag_current) else {
+        let (Some(DragMode::DrawAnnotation { start }), Some(current)) =
+            (&self.drag_mode, self.drag_current)
+        else {
             return None;
         };
+        let start = *start;
         let region = CaptureRegion::from_points(start, current);
         let annotation = match self.tool {
             Tool::Select => return None,
@@ -564,6 +902,12 @@ impl Overlay {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pinned {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.cancel(ctx);
+            }
+            return;
+        }
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         let action = ctx.input(|input| {
             let ctrl = input.modifiers.ctrl || input.modifiers.command;
@@ -577,12 +921,17 @@ impl Overlay {
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::Z),
                 input.key_pressed(egui::Key::Y),
+                input.key_pressed(egui::Key::H),
+                input.key_pressed(egui::Key::P),
                 wants_keyboard,
             )
         });
         match action {
             Some(ShortcutAction::Cancel) => self.cancel(ctx),
             Some(ShortcutAction::Copy) => self.finish(ctx, false),
+            Some(ShortcutAction::CopyPath) => self.finish_copy_path(ctx),
+            Some(ShortcutAction::CopyColor) => self.copy_hovered_color(),
+            Some(ShortcutAction::Pin) => self.pin_selection(ctx),
             Some(ShortcutAction::Save) => self.finish(ctx, true),
             Some(ShortcutAction::Undo) => {
                 self.undo();
@@ -592,6 +941,120 @@ impl Overlay {
             }
             None => {}
         }
+    }
+
+    fn render_loupe(
+        &self,
+        painter: &egui::Painter,
+        viewport: egui::Rect,
+        pointer_pos: egui::Pos2,
+        px: u32,
+        py: u32,
+    ) {
+        if self.image.width() == 0 || self.image.height() == 0 {
+            return;
+        }
+        let grid_px = LOUPE_GRID as f32 * LOUPE_ZOOM;
+        let label_h = 20.0;
+        let pad = 4.0;
+        let card_w = grid_px + pad * 2.0;
+        let card_h = grid_px + label_h + pad * 2.0;
+        let offset = 18.0;
+        let mut x = pointer_pos.x + offset;
+        let mut y = pointer_pos.y + offset;
+        if x + card_w + EDGE_PADDING > viewport.right() {
+            x = pointer_pos.x - offset - card_w;
+        }
+        if y + card_h + EDGE_PADDING > viewport.bottom() {
+            y = pointer_pos.y - offset - card_h;
+        }
+        x = x.clamp(
+            viewport.left() + EDGE_PADDING,
+            (viewport.right() - card_w - EDGE_PADDING).max(viewport.left() + EDGE_PADDING),
+        );
+        y = y.clamp(
+            viewport.top() + EDGE_PADDING,
+            (viewport.bottom() - card_h - EDGE_PADDING).max(viewport.top() + EDGE_PADDING),
+        );
+
+        let card_rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(card_w, card_h));
+        painter.rect_filled(
+            card_rect,
+            6.0,
+            egui::Color32::from_rgba_unmultiplied(20, 20, 24, 240),
+        );
+        painter.rect_stroke(
+            card_rect,
+            6.0,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 55),
+            ),
+            egui::StrokeKind::Inside,
+        );
+
+        let grid_origin = egui::pos2(x + pad, y + pad);
+        let half = LOUPE_GRID / 2;
+        let img_w = self.image.width() as i32;
+        let img_h = self.image.height() as i32;
+        for dy in -half..=half {
+            for dx in -half..=half {
+                let sx = px as i32 + dx;
+                let sy = py as i32 + dy;
+                let c = if sx >= 0 && sy >= 0 && sx < img_w && sy < img_h {
+                    let p = self.image.get_pixel(sx as u32, sy as u32).0;
+                    egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], 255)
+                } else {
+                    egui::Color32::BLACK
+                };
+                let cell = egui::Rect::from_min_size(
+                    egui::pos2(
+                        grid_origin.x + (dx + half) as f32 * LOUPE_ZOOM,
+                        grid_origin.y + (dy + half) as f32 * LOUPE_ZOOM,
+                    ),
+                    egui::vec2(LOUPE_ZOOM, LOUPE_ZOOM),
+                );
+                painter.rect_filled(cell, 0.0, c);
+            }
+        }
+        let center_cell = egui::Rect::from_min_size(
+            egui::pos2(
+                grid_origin.x + half as f32 * LOUPE_ZOOM,
+                grid_origin.y + half as f32 * LOUPE_ZOOM,
+            ),
+            egui::vec2(LOUPE_ZOOM, LOUPE_ZOOM),
+        );
+        painter.rect_stroke(
+            center_cell,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::WHITE),
+            egui::StrokeKind::Outside,
+        );
+
+        let center_rgba = self.image.get_pixel(px, py).0;
+        let hex = format_hex_rgb(center_rgba);
+        let info_y = grid_origin.y + grid_px + 3.0;
+        let swatch_rect = egui::Rect::from_min_size(
+            egui::pos2(grid_origin.x, info_y + 2.0),
+            egui::vec2(10.0, 10.0),
+        );
+        painter.rect_filled(
+            swatch_rect,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(
+                center_rgba[0],
+                center_rgba[1],
+                center_rgba[2],
+                255,
+            ),
+        );
+        painter.text(
+            egui::pos2(grid_origin.x + 14.0, info_y + 7.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{px},{py} {hex}"),
+            egui::FontId::monospace(9.5),
+            egui::Color32::WHITE,
+        );
     }
 
     fn render_toolbar(
@@ -729,6 +1192,16 @@ impl Overlay {
 
                                 ui.separator();
 
+                                if ui.button(s.pin).on_hover_text(s.pin_tooltip).clicked() {
+                                    self.pin_selection(ctx);
+                                }
+                                if ui
+                                    .button(s.copy_path)
+                                    .on_hover_text(s.copy_path_tooltip)
+                                    .clicked()
+                                {
+                                    self.finish_copy_path(ctx);
+                                }
                                 if ui.button(s.copy).on_hover_text(s.copy_tooltip).clicked() {
                                     self.finish(ctx, false);
                                 }
@@ -759,6 +1232,11 @@ impl Overlay {
 }
 
 impl eframe::App for Overlay {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Explicit opaque neutral black clear color prevents compositor alpha bleed-through.
+        [0.0, 0.0, 0.0, 1.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.finished {
@@ -772,10 +1250,6 @@ impl eframe::App for Overlay {
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-
-        if response.hovered() || response.dragged() {
-            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
 
         if self.texture.is_none() && self.image.width() > 0 && self.image.height() > 0 {
             let color = egui::ColorImage::from_rgba_unmultiplied(
@@ -792,6 +1266,73 @@ impl eframe::App for Overlay {
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
+        }
+
+        if self.pinned {
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.5, SELECTION_BORDER_COLOR),
+                egui::StrokeKind::Inside,
+            );
+            if response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if response.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                painter.text(
+                    egui::pos2(rect.left() + 6.0, rect.bottom() - 6.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    strings(self.lang).pinned_hint,
+                    egui::FontId::monospace(10.0),
+                    egui::Color32::WHITE,
+                );
+            }
+            return;
+        }
+
+        let pointer_pos = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos());
+        self.hover_pixel = pointer_pos.and_then(|pos| {
+            if self.image.width() == 0 || self.image.height() == 0 {
+                return None;
+            }
+            let pt = self.image_point(pos, rect);
+            Some((
+                (pt.0.floor() as u32).min(self.image.width().saturating_sub(1)),
+                (pt.1.floor() as u32).min(self.image.height().saturating_sub(1)),
+            ))
+        });
+
+        let handle_tol = self.image_tolerance(rect, HANDLE_HIT_RADIUS_PX);
+        let ann_tol = self.image_tolerance(rect, ANNOTATION_HIT_TOLERANCE_PX);
+
+        if response.hovered() || response.dragged() {
+            let cursor = if let Some(DragMode::ResizeSelection { handle }) = self.drag_mode {
+                resize_cursor_icon(handle)
+            } else if matches!(self.drag_mode, Some(DragMode::MoveAnnotation { .. })) {
+                egui::CursorIcon::Grabbing
+            } else if self.tool == Tool::Select {
+                if let Some(pos) = pointer_pos {
+                    let pt = self.image_point(pos, rect);
+                    if let Some(handle) = self
+                        .selection
+                        .and_then(|sel| hit_test_resize_handle(pt, sel, handle_tol))
+                    {
+                        resize_cursor_icon(handle)
+                    } else if find_topmost_annotation(&self.annotations, pt, ann_tol).is_some() {
+                        egui::CursorIcon::Grab
+                    } else {
+                        egui::CursorIcon::Crosshair
+                    }
+                } else {
+                    egui::CursorIcon::Crosshair
+                }
+            } else {
+                egui::CursorIcon::Crosshair
+            };
+            ctx.set_cursor_icon(cursor);
         }
 
         if response.clicked() {
@@ -824,11 +1365,26 @@ impl eframe::App for Overlay {
         if response.drag_started() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let pt = self.image_point(pos, rect);
-                self.drag_start = Some(pt);
                 self.drag_current = Some(pt);
-                if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
-                    self.freehand_points.clear();
-                    self.freehand_points.push(pt);
+                if self.tool == Tool::Select {
+                    if let Some(handle) = self
+                        .selection
+                        .and_then(|sel| hit_test_resize_handle(pt, sel, handle_tol))
+                    {
+                        self.drag_mode = Some(DragMode::ResizeSelection { handle });
+                    } else if let Some(index) =
+                        find_topmost_annotation(&self.annotations, pt, ann_tol)
+                    {
+                        self.drag_mode = Some(DragMode::MoveAnnotation { index, last_pt: pt });
+                    } else {
+                        self.drag_mode = Some(DragMode::NewSelection { start: pt });
+                    }
+                } else {
+                    self.drag_mode = Some(DragMode::DrawAnnotation { start: pt });
+                    if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
+                        self.freehand_points.clear();
+                        self.freehand_points.push(pt);
+                    }
                 }
             }
         }
@@ -836,112 +1392,154 @@ impl eframe::App for Overlay {
             if let Some(pos) = response.interact_pointer_pos() {
                 let pt = self.image_point(pos, rect);
                 self.drag_current = Some(pt);
-                if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
-                    let push = match self.freehand_points.last() {
-                        Some(last) => {
-                            let dx = pt.0 - last.0;
-                            let dy = pt.1 - last.1;
-                            dx * dx + dy * dy >= FREEHAND_MIN_DIST_SQ
+                match &mut self.drag_mode {
+                    Some(DragMode::ResizeSelection { handle }) => {
+                        if let Some(sel) = self.selection {
+                            self.selection = Some(apply_resize_handle(
+                                sel,
+                                *handle,
+                                pt,
+                                self.image.width() as f32,
+                                self.image.height() as f32,
+                            ));
                         }
-                        None => true,
-                    };
-                    if push {
-                        self.freehand_points.push(pt);
                     }
+                    Some(DragMode::MoveAnnotation { index, last_pt }) => {
+                        let dx = pt.0 - last_pt.0;
+                        let dy = pt.1 - last_pt.1;
+                        if let Some(ann) = self.annotations.get_mut(*index) {
+                            ann.annotation = translate_annotation(&ann.annotation, dx, dy);
+                        }
+                        *last_pt = pt;
+                    }
+                    Some(DragMode::DrawAnnotation { .. }) => {
+                        if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
+                            let push = match self.freehand_points.last() {
+                                Some(last) => {
+                                    let dx = pt.0 - last.0;
+                                    let dy = pt.1 - last.1;
+                                    dx * dx + dy * dy >= FREEHAND_MIN_DIST_SQ
+                                }
+                                None => true,
+                            };
+                            if push {
+                                self.freehand_points.push(pt);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         if response.drag_stopped() {
-            if let (Some(start), Some(pos)) =
-                (self.drag_start.take(), response.interact_pointer_pos())
-            {
-                let end = self.image_point(pos, rect);
-                self.drag_current = None;
-                let region = CaptureRegion::from_points(start, end);
-                match self.tool {
-                    Tool::Select => {
+            let mode = self.drag_mode.take();
+            let end_opt = response
+                .interact_pointer_pos()
+                .map(|p| self.image_point(p, rect));
+            self.drag_current = None;
+            if let (Some(mode), Some(end)) = (mode, end_opt) {
+                match mode {
+                    DragMode::NewSelection { start } => {
+                        let region = CaptureRegion::from_points(start, end);
                         if region.width >= 1.0 && region.height >= 1.0 {
                             self.selection = Some(region);
                         }
                     }
-                    Tool::Arrow => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Arrow {
-                            from: start,
-                            to: end,
-                        },
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
-                    Tool::Rectangle => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Rectangle(region),
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
-                    Tool::Ellipse => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Ellipse(region),
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
-                    Tool::Text => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Text {
-                            at: start,
-                            text: self.text_input.clone(),
-                        },
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
-                    Tool::Pen => {
-                        let mut points = std::mem::take(&mut self.freehand_points);
-                        if points.last().copied() != Some(end) {
-                            points.push(end);
+                    DragMode::ResizeSelection { handle } => {
+                        if let Some(sel) = self.selection {
+                            self.selection = Some(apply_resize_handle(
+                                sel,
+                                handle,
+                                end,
+                                self.image.width() as f32,
+                                self.image.height() as f32,
+                            ));
                         }
-                        if !points.is_empty() {
-                            self.push_annotation(StyledAnnotation {
-                                annotation: Annotation::Pen { points },
+                    }
+                    DragMode::MoveAnnotation { .. } => {}
+                    DragMode::DrawAnnotation { start } => {
+                        let region = CaptureRegion::from_points(start, end);
+                        match self.tool {
+                            Tool::Select => {}
+                            Tool::Arrow => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Arrow {
+                                    from: start,
+                                    to: end,
+                                },
                                 color: self.active_color,
                                 thickness: self.thickness,
-                            });
-                        }
-                    }
-                    Tool::Highlighter => {
-                        let mut points = std::mem::take(&mut self.freehand_points);
-                        if points.last().copied() != Some(end) {
-                            points.push(end);
-                        }
-                        if !points.is_empty() {
-                            self.push_annotation(StyledAnnotation {
-                                annotation: Annotation::Highlighter { points },
+                            }),
+                            Tool::Rectangle => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Rectangle(region),
                                 color: self.active_color,
                                 thickness: self.thickness,
-                            });
+                            }),
+                            Tool::Ellipse => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Ellipse(region),
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            }),
+                            Tool::Text => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Text {
+                                    at: start,
+                                    text: self.text_input.clone(),
+                                },
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            }),
+                            Tool::Pen => {
+                                let mut points = std::mem::take(&mut self.freehand_points);
+                                if points.last().copied() != Some(end) {
+                                    points.push(end);
+                                }
+                                if !points.is_empty() {
+                                    self.push_annotation(StyledAnnotation {
+                                        annotation: Annotation::Pen { points },
+                                        color: self.active_color,
+                                        thickness: self.thickness,
+                                    });
+                                }
+                            }
+                            Tool::Highlighter => {
+                                let mut points = std::mem::take(&mut self.freehand_points);
+                                if points.last().copied() != Some(end) {
+                                    points.push(end);
+                                }
+                                if !points.is_empty() {
+                                    self.push_annotation(StyledAnnotation {
+                                        annotation: Annotation::Highlighter { points },
+                                        color: self.active_color,
+                                        thickness: self.thickness,
+                                    });
+                                }
+                            }
+                            Tool::Step => {
+                                let number = self.next_step_number();
+                                self.push_annotation(StyledAnnotation {
+                                    annotation: Annotation::Step { at: end, number },
+                                    color: self.active_color,
+                                    thickness: self.thickness,
+                                });
+                            }
+                            Tool::Pixelate => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Pixelate(region),
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            }),
+                            Tool::Blur => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Blur(region),
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            }),
+                            Tool::Censor => self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Censor(region),
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            }),
                         }
                     }
-                    Tool::Step => {
-                        let number = self.next_step_number();
-                        self.push_annotation(StyledAnnotation {
-                            annotation: Annotation::Step { at: end, number },
-                            color: self.active_color,
-                            thickness: self.thickness,
-                        });
-                    }
-                    Tool::Pixelate => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Pixelate(region),
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
-                    Tool::Blur => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Blur(region),
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
-                    Tool::Censor => self.push_annotation(StyledAnnotation {
-                        annotation: Annotation::Censor(region),
-                        color: self.active_color,
-                        thickness: self.thickness,
-                    }),
                 }
             } else {
-                self.drag_current = None;
                 self.freehand_points.clear();
             }
         }
@@ -957,6 +1555,9 @@ impl eframe::App for Overlay {
                 egui::Stroke::new(2.0, SELECTION_BORDER_COLOR),
                 egui::StrokeKind::Inside,
             );
+            if let Some(sel) = active_selection {
+                paint_resize_handles(&painter, self, sel, rect);
+            }
         } else {
             painter.rect_filled(rect, 0.0, DIM_OVERLAY_COLOR);
         }
@@ -986,20 +1587,52 @@ impl eframe::App for Overlay {
             painter.galley(badge_min + padding, galley, egui::Color32::WHITE);
         }
 
+        if response.hovered() {
+            if let (Some(pos), Some((px, py))) = (pointer_pos, self.hover_pixel) {
+                self.render_loupe(&painter, rect, pos, px, py);
+            }
+        }
+
         self.render_toolbar(&ctx, rect, sel_screen_rect);
     }
 }
 
+fn paint_resize_handles(
+    painter: &egui::Painter,
+    overlay: &Overlay,
+    sel: CaptureRegion,
+    viewport: egui::Rect,
+) {
+    let half = egui::vec2(HANDLE_SIZE * 0.5, HANDLE_SIZE * 0.5);
+    for (_, img_pt) in handle_positions(sel) {
+        let screen_pt = overlay.image_to_screen(img_pt, viewport);
+        let handle_rect = egui::Rect::from_min_max(screen_pt - half, screen_pt + half);
+        painter.rect_filled(handle_rect, 1.0, egui::Color32::WHITE);
+        painter.rect_stroke(
+            handle_rect,
+            1.0,
+            egui::Stroke::new(1.5, SELECTION_BORDER_COLOR),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
 fn paint_dimmed_surround(painter: &egui::Painter, viewport: egui::Rect, sel: egui::Rect) {
-    let top = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), sel.top()));
-    let bottom = egui::Rect::from_min_max(egui::pos2(viewport.left(), sel.bottom()), viewport.max);
+    let clamped = sel.intersect(viewport);
+    if !clamped.is_positive() {
+        painter.rect_filled(viewport, 0.0, DIM_OVERLAY_COLOR);
+        return;
+    }
+    let top = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), clamped.top()));
+    let bottom =
+        egui::Rect::from_min_max(egui::pos2(viewport.left(), clamped.bottom()), viewport.max);
     let left = egui::Rect::from_min_max(
-        egui::pos2(viewport.left(), sel.top()),
-        egui::pos2(sel.left(), sel.bottom()),
+        egui::pos2(viewport.left(), clamped.top()),
+        egui::pos2(clamped.left(), clamped.bottom()),
     );
     let right = egui::Rect::from_min_max(
-        egui::pos2(sel.right(), sel.top()),
-        egui::pos2(viewport.right(), sel.bottom()),
+        egui::pos2(clamped.right(), clamped.top()),
+        egui::pos2(viewport.right(), clamped.bottom()),
     );
     for strip in [top, bottom, left, right] {
         if strip.width() > 0.0 && strip.height() > 0.0 {
@@ -1151,10 +1784,11 @@ fn paint_annotation(
         }
         Annotation::Blur(region) => {
             let r = box_rect(region);
+            // Neutral frosted gray preview (no blue tint).
             painter.rect_filled(
                 r,
                 0.0,
-                egui::Color32::from_rgba_unmultiplied(210, 225, 245, 95),
+                egui::Color32::from_rgba_unmultiplied(220, 220, 220, 95),
             );
             painter.rect_stroke(
                 r,
@@ -1213,8 +1847,7 @@ fn box_blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, height: usize, 
                 sums[c] += src[idx + c] as u32;
             }
         }
-        for i in 1..=radius {
-            let _ = i;
+        for _ in 1..=radius {
             let idx = row_offset;
             for c in 0..4 {
                 sums[c] += src[idx + c] as u32;
@@ -1706,6 +2339,114 @@ mod tests {
     use flashshot_core::MonitorInfo;
 
     #[test]
+    fn clean_export_preserves_exact_pixels_without_tint() {
+        let mut source = RgbaImage::new(20, 20);
+        for y in 0..20 {
+            for x in 0..20 {
+                source.put_pixel(x, y, image::Rgba([(x * 12) as u8, (y * 12) as u8, 40, 255]));
+            }
+        }
+        let exported = render_export(
+            &source,
+            Some(CaptureRegion {
+                x: 4.0,
+                y: 5.0,
+                width: 8.0,
+                height: 6.0,
+            }),
+            &[],
+        );
+        assert_eq!(exported.dimensions(), (8, 6));
+        for y in 0..6 {
+            for x in 0..8 {
+                assert_eq!(exported.get_pixel(x, y), source.get_pixel(x + 4, y + 5));
+            }
+        }
+    }
+
+    #[test]
+    fn resize_handles_hit_test_and_resize_correctly() {
+        let sel = CaptureRegion {
+            x: 20.0,
+            y: 30.0,
+            width: 100.0,
+            height: 60.0,
+        };
+        assert_eq!(
+            hit_test_resize_handle((20.0, 30.0), sel, 6.0),
+            Some(ResizeHandle::TopLeft)
+        );
+        assert_eq!(
+            hit_test_resize_handle((70.0, 90.0), sel, 6.0),
+            Some(ResizeHandle::Bottom)
+        );
+        assert_eq!(
+            hit_test_resize_handle((120.0, 60.0), sel, 6.0),
+            Some(ResizeHandle::Right)
+        );
+        assert_eq!(hit_test_resize_handle((70.0, 60.0), sel, 6.0), None);
+
+        let grown =
+            apply_resize_handle(sel, ResizeHandle::BottomRight, (150.0, 110.0), 300.0, 200.0);
+        assert_eq!(
+            grown,
+            CaptureRegion {
+                x: 20.0,
+                y: 30.0,
+                width: 130.0,
+                height: 80.0,
+            }
+        );
+
+        let flipped = apply_resize_handle(sel, ResizeHandle::Left, (140.0, 60.0), 300.0, 200.0);
+        assert_eq!(flipped.x, 120.0);
+        assert_eq!(flipped.width, 20.0);
+    }
+
+    #[test]
+    fn hit_tests_and_moves_topmost_annotation() {
+        let rect_ann = StyledAnnotation {
+            annotation: Annotation::Rectangle(CaptureRegion {
+                x: 10.0,
+                y: 10.0,
+                width: 50.0,
+                height: 40.0,
+            }),
+            color: COLOR_PRESETS[0],
+            thickness: 3.0,
+        };
+        let step_ann = StyledAnnotation {
+            annotation: Annotation::Step {
+                at: (30.0, 10.0),
+                number: 1,
+            },
+            color: COLOR_PRESETS[3],
+            thickness: 3.0,
+        };
+        let list = vec![rect_ann, step_ann];
+        assert_eq!(find_topmost_annotation(&list, (30.0, 10.0), 6.0), Some(1));
+        assert_eq!(find_topmost_annotation(&list, (10.0, 35.0), 6.0), Some(0));
+        assert_eq!(find_topmost_annotation(&list, (200.0, 200.0), 6.0), None);
+
+        let moved = translate_annotation(&list[0].annotation, 15.0, -5.0);
+        assert_eq!(
+            moved,
+            Annotation::Rectangle(CaptureRegion {
+                x: 25.0,
+                y: 5.0,
+                width: 50.0,
+                height: 40.0,
+            })
+        );
+    }
+
+    #[test]
+    fn formats_hex_rgb_uppercase() {
+        assert_eq!(format_hex_rgb([239, 68, 68, 255]), "#EF4444");
+        assert_eq!(format_hex_rgb([0, 15, 255, 128]), "#000FFF");
+    }
+
+    #[test]
     fn stitches_monitors_with_different_scales_and_origins() {
         let monitors = vec![
             MonitorCapture {
@@ -1806,11 +2547,8 @@ mod tests {
         draw_highlighter(&mut image, &points, yellow, 12);
         let center = image.get_pixel(18, 20).0;
         let single = image.get_pixel(28, 20).0;
-        // Overlapping pass should produce the exact same blended color as a single pass.
         assert_eq!(center, single);
-        // Should be visibly tinted yellow while staying bright/readable.
         assert!(center[0] > 200 && center[2] < 240 && center[2] > 100);
-        // Outside stroke stays pure white.
         assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 255]);
     }
 
@@ -1844,12 +2582,10 @@ mod tests {
             blue,
             3,
         );
-        // Top, bottom, left, right extrema should be painted.
         assert_eq!(image.get_pixel(30, 10).0, blue);
         assert_eq!(image.get_pixel(30, 40).0, blue);
         assert_eq!(image.get_pixel(10, 25).0, blue);
         assert_eq!(image.get_pixel(50, 25).0, blue);
-        // Center remains white.
         assert_eq!(image.get_pixel(30, 25).0, [255, 255, 255, 255]);
     }
 
@@ -1881,7 +2617,6 @@ mod tests {
         assert!(overlay.redo());
         assert_eq!(overlay.next_step_number(), 3);
 
-        // Adding a new annotation clears the redo stack.
         assert!(overlay.undo());
         assert_eq!(overlay.redo_stack.len(), 1);
         overlay.push_annotation(StyledAnnotation {
@@ -1903,7 +2638,6 @@ mod tests {
         let mut image = RgbaImage::from_pixel(60, 60, image::Rgba([255, 255, 255, 255]));
         let blue = [59, 130, 246, 255];
         draw_step(&mut image, (30.0, 30.0), 1, blue, 14.0);
-        // Circle interior has blue pixels and white contrast border/digit pixels.
         let has_blue = (18..42).any(|x| (18..42).any(|y| image.get_pixel(x, y).0 == blue));
         let has_white_inside =
             (25..35).any(|x| (25..35).any(|y| image.get_pixel(x, y).0 == [255, 255, 255, 255]));
@@ -1956,9 +2690,7 @@ mod tests {
             &annotations,
         );
         assert_eq!(exported.dimensions(), (60, 30));
-        // Shaft midpoint: (40, 30) - (10, 20) = (30, 10)
         assert_eq!(*exported.get_pixel(30, 10), image::Rgba(blue));
-        // Arrowhead wing should also be drawn near tip (50, 10)
         assert_eq!(*exported.get_pixel(50, 10), image::Rgba(blue));
         let has_wing_pixel =
             (35..50).any(|px| (3..9).any(|py| *exported.get_pixel(px, py) == image::Rgba(blue)));
@@ -1976,49 +2708,83 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_resolution_covers_undo_redo_and_text_guard() {
-        // Esc & Ctrl+S always work even while typing.
+    fn shortcut_resolution_covers_pro_bindings_and_text_guard() {
         assert_eq!(
-            resolve_shortcut(true, false, false, false, false, false, false, false, true),
+            resolve_shortcut(
+                true, false, false, false, false, false, false, false, false, false, true
+            ),
             Some(ShortcutAction::Cancel)
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, false, false, true, false, false, true),
+            resolve_shortcut(
+                false, false, true, false, false, true, false, false, false, false, true
+            ),
             Some(ShortcutAction::Save)
         );
-        // Copy shortcuts
         assert_eq!(
-            resolve_shortcut(false, true, false, false, false, false, false, false, false),
+            resolve_shortcut(
+                false, false, true, true, true, false, false, false, false, false, false
+            ),
+            Some(ShortcutAction::CopyPath)
+        );
+        assert_eq!(
+            resolve_shortcut(
+                false, true, false, false, false, false, false, false, false, false, false
+            ),
             Some(ShortcutAction::Copy)
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, false, true, false, false, false, false),
+            resolve_shortcut(
+                false, false, true, false, true, false, false, false, false, false, false
+            ),
             Some(ShortcutAction::Copy)
         );
-        // Undo & Redo shortcuts
         assert_eq!(
-            resolve_shortcut(false, false, true, false, false, false, true, false, false),
+            resolve_shortcut(
+                false, false, true, false, false, false, true, false, false, false, false
+            ),
             Some(ShortcutAction::Undo)
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, false, false, false, false, true, false),
+            resolve_shortcut(
+                false, false, true, false, false, false, false, true, false, false, false
+            ),
             Some(ShortcutAction::Redo)
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, true, false, false, true, false, false),
+            resolve_shortcut(
+                false, false, true, true, false, false, true, false, false, false, false
+            ),
             Some(ShortcutAction::Redo)
         );
-        // Guarded while typing
         assert_eq!(
-            resolve_shortcut(false, false, true, false, true, false, false, false, true),
+            resolve_shortcut(
+                false, false, false, false, false, false, false, false, true, false, false
+            ),
+            Some(ShortcutAction::CopyColor)
+        );
+        assert_eq!(
+            resolve_shortcut(
+                false, false, false, true, true, false, false, false, false, false, false
+            ),
+            Some(ShortcutAction::CopyColor)
+        );
+        assert_eq!(
+            resolve_shortcut(
+                false, false, false, false, false, false, false, false, false, true, false
+            ),
+            Some(ShortcutAction::Pin)
+        );
+        assert_eq!(
+            resolve_shortcut(
+                false, false, false, false, false, false, false, false, true, false, true
+            ),
             None
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, false, false, false, true, false, true),
-            None
-        );
-        assert_eq!(
-            resolve_shortcut(false, false, true, false, false, false, false, true, true),
+            resolve_shortcut(
+                false, false, false, false, false, false, false, false, false, true, true
+            ),
             None
         );
     }
