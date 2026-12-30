@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Flashshot
+Comment=Minimal one-shot screenshot and annotation tool
+Comment[es]=Herramienta minimalista de captura y anotacion
+Exec=flashshot
+Icon=flashshot
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false

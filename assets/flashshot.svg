@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="flashshot-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="55%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="bg-glow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg-glow)"/>
+  <rect x="24" y="24" width="464" height="464" rx="100" fill="none" stroke="url(#flashshot-grad)" stroke-opacity="0.28" stroke-width="6"/>
+
+  <!-- Viewfinder frame brackets -->
+  <g fill="none" stroke="url(#flashshot-grad)" stroke-width="32" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M96 176 V128 A32 32 0 0 1 128 96 H176"/>
+    <path d="M336 96 H384 A32 32 0 0 1 416 128 V176"/>
+    <path d="M416 336 V384 A32 32 0 0 1 384 416 H336"/>
+    <path d="M176 416 H128 A32 32 0 0 1 96 384 V336"/>
+  </g>
+
+  <!-- Stylized lightning bolt -->
+  <path d="M294 114 L158 286 H254 L218 398 L354 226 H258 Z"
+        fill="url(#flashshot-grad)"/>
+</svg>
