@@ -337,8 +337,13 @@ impl CaptureRegion {
 pub enum Annotation {
     Arrow { from: (f32, f32), to: (f32, f32) },
     Rectangle(CaptureRegion),
+    Ellipse(CaptureRegion),
     Text { at: (f32, f32), text: String },
+    Pen { points: Vec<(f32, f32)> },
+    Highlighter { points: Vec<(f32, f32)> },
+    Step { at: (f32, f32), number: u32 },
     Pixelate(CaptureRegion),
+    Blur(CaptureRegion),
     Censor(CaptureRegion),
 }
 
@@ -348,8 +353,13 @@ pub enum Tool {
     Select,
     Arrow,
     Rectangle,
+    Ellipse,
     Text,
+    Pen,
+    Highlighter,
+    Step,
     Pixelate,
+    Blur,
     Censor,
 }
 

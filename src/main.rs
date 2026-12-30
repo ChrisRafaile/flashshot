@@ -1,68 +1,169 @@
-fn print_help() {
+use flashshot_ui::{strings, Lang};
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Capture,
+    Help,
+    Version,
+    #[cfg(target_os = "linux")]
+    ServeClipboard,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedArgs {
+    action: CliAction,
+    lang: Lang,
+}
+
+fn parse_args<I, S>(args: I, default_lang: Lang) -> Result<ParsedArgs, Lang>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut lang = default_lang;
+    let mut action: Option<CliAction> = None;
+    let mut iter = args.into_iter();
+
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        if let Some(value) = arg.strip_prefix("--lang=") {
+            lang = Lang::parse(value).ok_or(lang)?;
+        } else if arg == "--lang" {
+            let value = iter.next().ok_or(lang)?;
+            lang = Lang::parse(value.as_ref()).ok_or(lang)?;
+        } else if arg == "-h" || arg == "--help" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::Help);
+        } else if arg == "-V" || arg == "--version" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::Version);
+        } else if arg == "capture" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::Capture);
+        } else {
+            #[cfg(target_os = "linux")]
+            if arg == flashshot_platform::SERVE_CLIPBOARD_ARG {
+                if action.is_some() {
+                    return Err(lang);
+                }
+                action = Some(CliAction::ServeClipboard);
+                continue;
+            }
+            return Err(lang);
+        }
+    }
+
+    Ok(ParsedArgs {
+        action: action.unwrap_or(CliAction::Capture),
+        lang,
+    })
+}
+
+fn print_help(lang: Lang) {
+    let s = strings(lang);
     println!(
-        "flashshot {version}\n\
-Minimal one-shot screenshot and annotation tool.\n\
-\n\
-USAGE:\n\
-    flashshot [capture]\n\
-    flashshot [OPTIONS]\n\
-\n\
-OPTIONS:\n\
-    -h, --help       Show this help message and exit\n\
-    -V, --version    Show version and exit\n\
-\n\
-SHORTCUTS:\n\
-    Enter, Ctrl+C    Copy selection (or full desktop) and exit\n\
-    Ctrl+S           Save timestamped PNG to Pictures (or current directory) and exit\n\
-    Ctrl+Z           Undo last annotation\n\
-    Esc              Cancel and exit",
-        version = env!("CARGO_PKG_VERSION")
+        "flashshot {}\n{}",
+        env!("CARGO_PKG_VERSION"),
+        s.cli_help_body
     );
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let first = args.next();
-    let has_extra = args.next().is_some();
+    let default_lang = Lang::detect();
+    let parsed = match parse_args(std::env::args().skip(1), default_lang) {
+        Ok(parsed) => parsed,
+        Err(lang) => {
+            eprintln!("{}", strings(lang).cli_usage);
+            std::process::exit(2);
+        }
+    };
+    let s = strings(parsed.lang);
 
-    match first.as_deref() {
-        Some("-h" | "--help") if !has_extra => {
-            print_help();
+    match parsed.action {
+        CliAction::Help => {
+            print_help(parsed.lang);
             return;
         }
-        Some("-V" | "--version") if !has_extra => {
+        CliAction::Version => {
             println!("flashshot {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         #[cfg(target_os = "linux")]
-        Some(arg) if arg == flashshot_platform::SERVE_CLIPBOARD_ARG && !has_extra => {
+        CliAction::ServeClipboard => {
             if let Err(error) = flashshot_platform::serve_clipboard_from_stdin() {
-                eprintln!("Clipboard helper failed: {error}");
+                eprintln!("{}: {error}", s.cli_clipboard_helper_failed);
                 std::process::exit(1);
             }
             return;
         }
-        None | Some("capture") if !has_extra => {}
-        _ => {
-            eprintln!("Usage: flashshot [capture | --help | --version]");
-            std::process::exit(2);
-        }
+        CliAction::Capture => {}
     }
 
     match flashshot_platform::capture_monitors() {
         Ok(monitors) if monitors.is_empty() => {
-            eprintln!("No displays were found.");
+            eprintln!("{}", s.cli_no_displays);
             std::process::exit(1);
         }
         Ok(monitors) => {
-            if let Err(error) = flashshot_ui::launch(monitors) {
-                eprintln!("Could not open capture overlay: {error}");
+            if let Err(error) = flashshot_ui::launch_with_lang(monitors, parsed.lang) {
+                eprintln!("{}: {error}", s.cli_overlay_failed);
                 std::process::exit(1);
             }
         }
         Err(error) => {
-            eprintln!("Screen capture failed: {error}");
+            eprintln!("{}: {error}", s.cli_capture_failed);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_capture_and_lang_flags() {
+        assert_eq!(
+            parse_args::<[&str; 0], _>([], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::Capture,
+                lang: Lang::En
+            })
+        );
+        assert_eq!(
+            parse_args(["capture", "--lang", "es"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::Capture,
+                lang: Lang::Es
+            })
+        );
+        assert_eq!(
+            parse_args(["--lang=es", "--help"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::Help,
+                lang: Lang::Es
+            })
+        );
+        assert_eq!(
+            parse_args(["--version"], Lang::Es),
+            Ok(ParsedArgs {
+                action: CliAction::Version,
+                lang: Lang::Es
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_lang_and_unknown_args() {
+        assert!(parse_args(["--lang", "fr"], Lang::En).is_err());
+        assert!(parse_args(["--lang"], Lang::En).is_err());
+        assert!(parse_args(["--unknown"], Lang::En).is_err());
+        assert!(parse_args(["capture", "--help"], Lang::En).is_err());
     }
 }
