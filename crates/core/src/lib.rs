@@ -363,6 +363,261 @@ pub enum Tool {
     Censor,
 }
 
+/// Axis-aligned pixel rectangle parsed from `x,y,w,h`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRegion {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Parses a region string in `x,y,w,h` format.
+///
+/// `x` and `y` may be negative integers; `w` and `h` must be strictly positive.
+pub fn parse_region(input: &str) -> Result<PixelRegion, String> {
+    let parts: Vec<&str> = input.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!("invalid region '{input}': expected x,y,w,h"));
+    }
+    let x = parts[0]
+        .parse::<i32>()
+        .map_err(|_| format!("invalid region x coordinate '{}'", parts[0]))?;
+    let y = parts[1]
+        .parse::<i32>()
+        .map_err(|_| format!("invalid region y coordinate '{}'", parts[1]))?;
+    let width = parts[2]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid region width '{}'", parts[2]))?;
+    let height = parts[3]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid region height '{}'", parts[3]))?;
+    if width == 0 || height == 0 {
+        return Err("region width and height must be greater than zero".into());
+    }
+    Ok(PixelRegion {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Crops an RGBA8 pixel buffer to the intersection of `region` with `[0..src_width, 0..src_height]`.
+pub fn crop_rgba(
+    src_width: u32,
+    src_height: u32,
+    src: &[u8],
+    region: PixelRegion,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let expected = (src_width as usize)
+        .checked_mul(src_height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "source image dimensions overflow".to_string())?;
+    if src.len() < expected {
+        return Err("source RGBA buffer is smaller than declared dimensions".into());
+    }
+
+    let x0 = region.x.max(0) as i64;
+    let y0 = region.y.max(0) as i64;
+    let x1 = (region.x as i64 + region.width as i64).min(src_width as i64);
+    let y1 = (region.y as i64 + region.height as i64).min(src_height as i64);
+    if x1 <= x0 || y1 <= y0 {
+        return Err("region does not intersect the captured desktop".into());
+    }
+
+    let out_w = (x1 - x0) as u32;
+    let out_h = (y1 - y0) as u32;
+    let row_bytes = (out_w as usize) * 4;
+    let src_stride = (src_width as usize) * 4;
+    let mut out = vec![0u8; row_bytes * (out_h as usize)];
+
+    for row in 0..out_h as usize {
+        let src_start = ((y0 as usize) + row) * src_stride + (x0 as usize) * 4;
+        let dst_start = row * row_bytes;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src[src_start..src_start + row_bytes]);
+    }
+
+    Ok((out_w, out_h, out))
+}
+
+/// Escapes a string for safe embedding inside a JSON double-quoted string.
+pub fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_json_float(value: f32) -> String {
+    if value.is_finite() {
+        let s = format!("{value:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".into()
+        } else {
+            trimmed.into()
+        }
+    } else {
+        "1".into()
+    }
+}
+
+/// Formats structured JSON metadata for a completed capture.
+pub fn format_capture_json(
+    path: Option<&str>,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    clipboard: bool,
+) -> String {
+    let path_json = match path {
+        Some(p) => format!("\"{}\"", json_escape(p)),
+        None => "null".into(),
+    };
+    format!(
+        "{{\"path\":{path_json},\"width\":{width},\"height\":{height},\"format\":\"png\",\"scale_factor\":{},\"clipboard\":{clipboard}}}",
+        format_json_float(scale_factor)
+    )
+}
+
+/// Formats a JSON array describing connected monitors.
+pub fn format_monitors_json(monitors: &[MonitorInfo]) -> String {
+    let mut out = String::from("[");
+    for (idx, m) in monitors.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let scale = m.normalized_scale_factor();
+        let (lw, lh) = m.logical_size();
+        out.push_str(&format!(
+            "{{\"id\":\"{}\",\"x\":{},\"y\":{},\"pixel_width\":{},\"pixel_height\":{},\"logical_width\":{},\"logical_height\":{},\"scale_factor\":{}}}",
+            json_escape(&m.id),
+            m.x,
+            m.y,
+            m.pixel_width,
+            m.pixel_height,
+            format_json_float(lw),
+            format_json_float(lh),
+            format_json_float(scale)
+        ));
+    }
+    out.push(']');
+    out
+}
+
+/// Encodes an RGBA8 pixel buffer as a valid PNG image using pure `std`.
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("cannot encode empty image".into());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "image width overflows".to_string())?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "image dimensions overflow".to_string())?;
+    if rgba.len() < expected {
+        return Err("RGBA buffer is smaller than declared dimensions".into());
+    }
+
+    // Build filtered scanlines (filter type 0 = None).
+    let raw_len = (row_bytes + 1) * (height as usize);
+    let mut raw = Vec::with_capacity(raw_len);
+    for y in 0..height as usize {
+        raw.push(0u8);
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+
+    // Wrap raw scanlines in a zlib stream with stored DEFLATE blocks (RFC 1950/1951).
+    let adler = adler32(&raw);
+    let num_blocks = raw.len().div_ceil(65535);
+    let mut zlib = Vec::with_capacity(2 + raw.len() + num_blocks * 5 + 4);
+    zlib.push(0x78); // CMF: DEFLATE, 32K window
+    zlib.push(0x01); // FLG: no dict, check bits valid
+
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let end = (offset + 65535).min(raw.len());
+        let chunk = &raw[offset..end];
+        let is_final = end == raw.len();
+        let len = chunk.len() as u16;
+        let nlen = !len;
+        zlib.push(if is_final { 0x01 } else { 0x00 });
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(chunk);
+        offset = end;
+    }
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    ihdr[10] = 0; // compression method
+    ihdr[11] = 0; // filter method
+    ihdr[12] = 0; // interlace method
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = 0xffff_ffff_u32;
+    crc = crc32_update(crc, chunk_type);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +837,121 @@ mod tests {
                 height: 30.0,
             }
         );
+    }
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_pixel_regions() {
+        assert_eq!(
+            parse_region("10,20,300,200"),
+            Ok(PixelRegion {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200,
+            })
+        );
+        assert_eq!(
+            parse_region(" -100 , 0 , 640 , 480 "),
+            Ok(PixelRegion {
+                x: -100,
+                y: 0,
+                width: 640,
+                height: 480,
+            })
+        );
+        assert!(parse_region("0,0,0,100").is_err());
+        assert!(parse_region("0,0,100,0").is_err());
+        assert!(parse_region("0,0,-10,100").is_err());
+        assert!(parse_region("0,0,100").is_err());
+        assert!(parse_region("a,b,c,d").is_err());
+    }
+
+    #[test]
+    fn crops_rgba_and_clamps_negative_origins() {
+        // 2x2 image: [R, G; B, W]
+        let src = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let (w, h, cropped) = crop_rgba(
+            2,
+            2,
+            &src,
+            PixelRegion {
+                x: 1,
+                y: 0,
+                width: 1,
+                height: 2,
+            },
+        )
+        .expect("crop");
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(cropped, vec![0, 255, 0, 255, 255, 255, 255, 255]);
+
+        let (cw, ch, clamped) = crop_rgba(
+            2,
+            2,
+            &src,
+            PixelRegion {
+                x: -1,
+                y: -1,
+                width: 2,
+                height: 2,
+            },
+        )
+        .expect("clamped crop");
+        assert_eq!((cw, ch), (1, 1));
+        assert_eq!(clamped, vec![255, 0, 0, 255]);
+
+        assert!(crop_rgba(
+            2,
+            2,
+            &src,
+            PixelRegion {
+                x: 10,
+                y: 10,
+                width: 5,
+                height: 5,
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn escapes_and_formats_capture_and_monitor_json() {
+        assert_eq!(
+            json_escape("C:\\Users\\a\"b\n\t\x01"),
+            "C:\\\\Users\\\\a\\\"b\\n\\t\\u0001"
+        );
+        assert_eq!(
+            format_capture_json(Some("/tmp/a\"b.png"), 1920, 1080, 1.5, true),
+            "{\"path\":\"/tmp/a\\\"b.png\",\"width\":1920,\"height\":1080,\"format\":\"png\",\"scale_factor\":1.5,\"clipboard\":true}"
+        );
+        assert_eq!(
+            format_capture_json(None, 800, 600, 1.0, false),
+            "{\"path\":null,\"width\":800,\"height\":600,\"format\":\"png\",\"scale_factor\":1,\"clipboard\":false}"
+        );
+        let json = format_monitors_json(&[MonitorInfo {
+            id: "DP-1".into(),
+            x: 0,
+            y: 0,
+            pixel_width: 2560,
+            pixel_height: 1600,
+            scale_factor: 2.0,
+        }]);
+        assert!(json.contains("\"id\":\"DP-1\""));
+        assert!(json.contains("\"logical_width\":1280"));
+        assert!(json.contains("\"logical_height\":800"));
+        assert!(json.contains("\"scale_factor\":2"));
+    }
+
+    #[test]
+    fn encodes_valid_png_signature_and_chunks() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 255];
+        let png = encode_png_rgba(2, 1, &rgba).expect("png");
+        assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        assert!(encode_png_rgba(0, 1, &rgba).is_err());
+        assert!(encode_png_rgba(2, 2, &rgba).is_err());
     }
 }
