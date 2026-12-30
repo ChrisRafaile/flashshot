@@ -1,10 +1,15 @@
 mod mcp;
 
+use flashshot_core::config::{config_path, load_config, parse_hotkey, save_config};
+use flashshot_core::ipc::{start_ipc_server, try_wake_running_instance, IpcCommand, IpcResponse};
 use flashshot_core::{
     crop_rgba, encode_png_rgba, format_capture_json, format_monitors_json, parse_region,
     MonitorInfo, PixelRegion, VirtualBounds,
 };
+use flashshot_platform::autostart::{disable_autostart, enable_autostart};
+use flashshot_platform::hotkey::{register_global_hotkey, try_recv_hotkey_press, HotkeyStatus};
 use flashshot_platform::{ClipboardBackend, MonitorCapture, SystemClipboard};
+use flashshot_ui::tray::{create_tray, TrayAction};
 use flashshot_ui::{strings, Lang};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +27,11 @@ struct CaptureOptions {
 #[derive(Debug, PartialEq)]
 enum CliAction {
     Capture,
+    OverlayOnce,
+    SettingsOnce,
+    Tray,
+    EnableAutostart,
+    DisableAutostart,
     Full(CaptureOptions),
     Delay {
         seconds: f64,
@@ -45,6 +55,7 @@ enum CliAction {
 struct ParsedArgs {
     action: CliAction,
     lang: Lang,
+    hotkey: Option<String>,
 }
 
 fn parse_capture_options<I, S>(iter: &mut I, lang: Lang) -> Result<CaptureOptions, Lang>
@@ -106,6 +117,7 @@ where
 {
     let mut lang = default_lang;
     let mut action: Option<CliAction> = None;
+    let mut hotkey: Option<String> = None;
     let mut iter = args.into_iter();
 
     while let Some(raw) = iter.next() {
@@ -115,6 +127,17 @@ where
         } else if arg == "--lang" {
             let value = iter.next().ok_or(lang)?;
             lang = Lang::parse(value.as_ref()).ok_or(lang)?;
+        } else if let Some(value) = arg.strip_prefix("--hotkey=") {
+            if value.is_empty() {
+                return Err(lang);
+            }
+            hotkey = Some(value.to_string());
+        } else if arg == "--hotkey" {
+            let value = iter.next().ok_or(lang)?;
+            if value.as_ref().is_empty() {
+                return Err(lang);
+            }
+            hotkey = Some(value.as_ref().to_string());
         } else if arg == "-h" || arg == "--help" {
             if action.is_some() {
                 return Err(lang);
@@ -130,6 +153,31 @@ where
                 return Err(lang);
             }
             action = Some(CliAction::Capture);
+        } else if arg == "tray" || arg == "--tray" || arg == "--daemon" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::Tray);
+        } else if arg == "--overlay-once" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::OverlayOnce);
+        } else if arg == "--settings-once" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::SettingsOnce);
+        } else if arg == "--enable-autostart" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::EnableAutostart);
+        } else if arg == "--disable-autostart" {
+            if action.is_some() {
+                return Err(lang);
+            }
+            action = Some(CliAction::DisableAutostart);
         } else if arg == "full" {
             if action.is_some() {
                 return Err(lang);
@@ -195,6 +243,7 @@ where
     Ok(ParsedArgs {
         action: action.unwrap_or(CliAction::Capture),
         lang,
+        hotkey,
     })
 }
 
@@ -532,7 +581,49 @@ fn main() {
             }
             return;
         }
-        CliAction::Capture => {}
+        CliAction::EnableAutostart => {
+            match std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| enable_autostart(&exe))
+            {
+                Ok(path) => {
+                    println!("Autostart enabled: {}", path.display());
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("Could not enable autostart: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        CliAction::DisableAutostart => match disable_autostart() {
+            Ok(removed) => {
+                if removed {
+                    println!("Autostart disabled.");
+                } else {
+                    println!("Autostart was not enabled.");
+                }
+                return;
+            }
+            Err(error) => {
+                eprintln!("Could not disable autostart: {error}");
+                std::process::exit(1);
+            }
+        },
+        CliAction::SettingsOnce => {
+            run_settings_once(parsed.lang);
+            return;
+        }
+        CliAction::Tray => {
+            run_tray_mode(parsed.lang, parsed.hotkey);
+            return;
+        }
+        CliAction::OverlayOnce => {}
+        CliAction::Capture => {
+            if try_wake_running_instance(IpcCommand::Capture) {
+                return;
+            }
+        }
     }
 
     match flashshot_platform::capture_monitors() {
@@ -553,6 +644,125 @@ fn main() {
     }
 }
 
+fn spawn_self(args: &[&str]) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+fn wayland_hotkey_note(lang: Lang) -> Option<String> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if !is_wayland {
+        return None;
+    }
+    Some(strings(lang).settings_wayland_hint.to_string())
+}
+
+fn run_settings_once(lang: Lang) {
+    let mut cfg = load_config();
+    let cfg_path = config_path().to_string_lossy().into_owned();
+    let note = wayland_hotkey_note(lang);
+    if let Ok(Some(new_hotkey)) =
+        flashshot_ui::launch_settings(lang, cfg.hotkey.clone(), cfg_path, note)
+    {
+        if let Ok(parsed) = parse_hotkey(&new_hotkey) {
+            cfg.hotkey = parsed.to_string();
+            let _ = save_config(&cfg);
+        }
+    }
+}
+
+fn run_tray_mode(lang: Lang, hotkey_override: Option<String>) {
+    if try_wake_running_instance(IpcCommand::Ping) {
+        return;
+    }
+
+    let mut cfg = load_config();
+    if let Some(raw_hotkey) = hotkey_override {
+        match parse_hotkey(&raw_hotkey) {
+            Ok(parsed) => {
+                cfg.hotkey = parsed.to_string();
+                let _ = save_config(&cfg);
+            }
+            Err(error) => {
+                eprintln!("Invalid hotkey '{raw_hotkey}': {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let (ipc_tx, ipc_rx) = std::sync::mpsc::channel::<IpcCommand>();
+    let _ipc_server = match start_ipc_server(move |cmd| {
+        let reply = match cmd {
+            IpcCommand::Ping => IpcResponse::Pong,
+            _ => IpcResponse::Ok,
+        };
+        let _ = ipc_tx.send(cmd);
+        reply
+    }) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("Could not start local IPC server: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let (hotkey_guard, hotkey_status) = register_global_hotkey(&cfg.hotkey);
+    match hotkey_status {
+        HotkeyStatus::Registered(combo) => {
+            eprintln!("Global hotkey registered: {combo}");
+        }
+        HotkeyStatus::DelegatedToCompositor(note) => {
+            eprintln!("{note}");
+        }
+        HotkeyStatus::Unavailable(reason) => {
+            eprintln!("Global hotkey unavailable: {reason}");
+        }
+    }
+
+    let tray = match create_tray(lang) {
+        Ok(tray) => tray,
+        Err(error) => {
+            eprintln!("Could not initialize system tray: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let lang_code = lang.code();
+    loop {
+        while let Some(action) = tray.try_recv_action() {
+            match action {
+                TrayAction::NewCapture => spawn_self(&["--overlay-once", "--lang", lang_code]),
+                TrayAction::FullScreen => spawn_self(&["full", "--clipboard"]),
+                TrayAction::OpenSettings => spawn_self(&["--settings-once", "--lang", lang_code]),
+                TrayAction::Quit => return,
+            }
+        }
+
+        while let Ok(cmd) = ipc_rx.try_recv() {
+            match cmd {
+                IpcCommand::Capture => spawn_self(&["--overlay-once", "--lang", lang_code]),
+                IpcCommand::Full => spawn_self(&["full", "--clipboard"]),
+                IpcCommand::Quit => return,
+                IpcCommand::Ping => {}
+            }
+        }
+
+        if let Some(ref guard) = hotkey_guard {
+            if try_recv_hotkey_press(guard) {
+                spawn_self(&["--overlay-once", "--lang", lang_code]);
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,28 +773,84 @@ mod tests {
             parse_args::<[&str; 0], _>([], Lang::En),
             Ok(ParsedArgs {
                 action: CliAction::Capture,
-                lang: Lang::En
+                lang: Lang::En,
+                hotkey: None,
             })
         );
         assert_eq!(
             parse_args(["capture", "--lang", "es"], Lang::En),
             Ok(ParsedArgs {
                 action: CliAction::Capture,
-                lang: Lang::Es
+                lang: Lang::Es,
+                hotkey: None,
             })
         );
         assert_eq!(
             parse_args(["--lang=es", "--help"], Lang::En),
             Ok(ParsedArgs {
                 action: CliAction::Help,
-                lang: Lang::Es
+                lang: Lang::Es,
+                hotkey: None,
             })
         );
         assert_eq!(
             parse_args(["--version"], Lang::Es),
             Ok(ParsedArgs {
                 action: CliAction::Version,
-                lang: Lang::Es
+                lang: Lang::Es,
+                hotkey: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_tray_hotkey_and_autostart_flags() {
+        assert_eq!(
+            parse_args(["tray", "--hotkey", "Ctrl+Shift+S"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::Tray,
+                lang: Lang::En,
+                hotkey: Some("Ctrl+Shift+S".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(["--tray", "--hotkey=PrintScreen"], Lang::Es),
+            Ok(ParsedArgs {
+                action: CliAction::Tray,
+                lang: Lang::Es,
+                hotkey: Some("PrintScreen".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(["--daemon"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::Tray,
+                lang: Lang::En,
+                hotkey: None,
+            })
+        );
+        assert_eq!(
+            parse_args(["--enable-autostart"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::EnableAutostart,
+                lang: Lang::En,
+                hotkey: None,
+            })
+        );
+        assert_eq!(
+            parse_args(["--disable-autostart"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::DisableAutostart,
+                lang: Lang::En,
+                hotkey: None,
+            })
+        );
+        assert_eq!(
+            parse_args(["--overlay-once", "--lang", "es"], Lang::En),
+            Ok(ParsedArgs {
+                action: CliAction::OverlayOnce,
+                lang: Lang::Es,
+                hotkey: None,
             })
         );
     }
@@ -605,6 +871,7 @@ mod tests {
                     print_path: false,
                 }),
                 lang: Lang::En,
+                hotkey: None,
             })
         );
         assert_eq!(
@@ -618,6 +885,7 @@ mod tests {
                     },
                 },
                 lang: Lang::En,
+                hotkey: None,
             })
         );
         assert_eq!(
@@ -636,6 +904,7 @@ mod tests {
                     },
                 },
                 lang: Lang::En,
+                hotkey: None,
             })
         );
         assert_eq!(
@@ -643,6 +912,7 @@ mod tests {
             Ok(ParsedArgs {
                 action: CliAction::ListMonitors { json: true },
                 lang: Lang::En,
+                hotkey: None,
             })
         );
         assert_eq!(
@@ -650,6 +920,7 @@ mod tests {
             Ok(ParsedArgs {
                 action: CliAction::McpStdio,
                 lang: Lang::En,
+                hotkey: None,
             })
         );
     }
@@ -658,6 +929,8 @@ mod tests {
     fn rejects_invalid_lang_and_unknown_args() {
         assert!(parse_args(["--lang", "fr"], Lang::En).is_err());
         assert!(parse_args(["--lang"], Lang::En).is_err());
+        assert!(parse_args(["--hotkey"], Lang::En).is_err());
+        assert!(parse_args(["--hotkey="], Lang::En).is_err());
         assert!(parse_args(["--unknown"], Lang::En).is_err());
         assert!(parse_args(["capture", "--help"], Lang::En).is_err());
         assert!(parse_args(["delay", "-1"], Lang::En).is_err());
