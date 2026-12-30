@@ -333,6 +333,39 @@ impl ClipboardBackend for SystemClipboard {
             SessionKind::Unknown => unreachable!("handled above"),
         }
     }
+
+    fn copy_text(&mut self, text: &str) -> Result<(), String> {
+        validate_clipboard_text(text)?;
+
+        let session = SessionKind::detect();
+        if session == SessionKind::Unknown {
+            return Err(
+                "no display server detected (neither WAYLAND_DISPLAY nor DISPLAY is set)".into(),
+            );
+        }
+
+        let mut clipboard =
+            Clipboard::new().map_err(|error| format!("failed to open clipboard: {error}"))?;
+        match session {
+            SessionKind::Wayland => clipboard
+                .set()
+                .text(text.to_owned())
+                .map_err(|error| format!("failed to copy text to Wayland clipboard: {error}")),
+            SessionKind::X11 => clipboard
+                .set()
+                .wait_until(Instant::now() + X11_CLIPBOARD_HOLD_DURATION)
+                .text(text.to_owned())
+                .map_err(|error| format!("failed to copy text to X11 clipboard: {error}")),
+            SessionKind::Unknown => unreachable!("handled above"),
+        }
+    }
+}
+
+fn validate_clipboard_text(text: &str) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("cannot copy empty text to clipboard".into());
+    }
+    Ok(())
 }
 
 pub fn capture_monitors() -> Result<Vec<MonitorCapture>, String> {
@@ -537,5 +570,29 @@ mod tests {
         wrong_len.extend_from_slice(&2u32.to_le_bytes());
         wrong_len.extend_from_slice(&[0u8; 4]);
         assert!(decode_clipboard_payload(&wrong_len).is_err());
+    }
+
+    #[test]
+    fn converts_bgra_to_rgba_and_preserves_alpha() {
+        let mut bytes = [
+            10, 20, 200, 255, // B=10, G=20, R=200, A=255
+            0, 128, 255, 64, // B=0, G=128, R=255, A=64
+        ];
+        crate::bgra_to_rgba(&mut bytes);
+        assert_eq!(bytes, [200, 20, 10, 255, 255, 128, 0, 64]);
+    }
+
+    #[test]
+    fn bgra_to_rgba_leaves_trailing_bytes_untouched() {
+        let mut bytes = [1, 2, 3, 4, 9, 8];
+        crate::bgra_to_rgba(&mut bytes);
+        assert_eq!(bytes, [3, 2, 1, 4, 9, 8]);
+    }
+
+    #[test]
+    fn validates_clipboard_text() {
+        assert!(validate_clipboard_text("").is_err());
+        assert!(validate_clipboard_text("/tmp/flashshot.png").is_ok());
+        assert!(validate_clipboard_text("#22d3ee").is_ok());
     }
 }

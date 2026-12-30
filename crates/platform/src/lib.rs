@@ -12,6 +12,17 @@ pub trait CaptureBackend {
 
 pub trait ClipboardBackend {
     fn copy_image(&mut self, image: &RgbaImage) -> Result<(), String>;
+
+    fn copy_text(&mut self, _text: &str) -> Result<(), String> {
+        Err("text clipboard is not supported on this backend".into())
+    }
+}
+
+/// Converts packed BGRA pixel bytes into RGBA in place, preserving alpha.
+pub fn bgra_to_rgba(bytes: &mut [u8]) {
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
 }
 
 #[cfg(target_os = "linux")]
