@@ -49,15 +49,32 @@ pub fn launch(monitors: Vec<MonitorCapture>) -> eframe::Result {
     launch_with_lang(monitors, Lang::detect())
 }
 
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../../../assets/flashshot.png");
+    let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    let (width, height) = decoded.dimensions();
+    Some(egui::IconData {
+        rgba: decoded.into_raw(),
+        width,
+        height,
+    })
+}
+
 pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Result {
     // Drop raw monitor capture buffers immediately after stitching to minimize peak RAM.
     let image = stitch_monitors(monitors);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_fullscreen(true)
+        .with_decorations(false)
+        .with_always_on_top();
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_fullscreen(true)
-            .with_decorations(false)
-            .with_always_on_top(),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
