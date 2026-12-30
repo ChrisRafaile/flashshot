@@ -1,3 +1,6 @@
+pub mod config;
+pub mod ipc;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorInfo {
     pub id: String,
