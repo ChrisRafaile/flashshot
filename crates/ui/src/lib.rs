@@ -34,11 +34,6 @@ const MIN_THICKNESS: f32 = 1.0;
 const MAX_THICKNESS: f32 = 24.0;
 const FREEHAND_MIN_DIST_SQ: f32 = 2.25;
 
-// Integration hook: replace body with `clipboard.copy_text(text)` once ClipboardBackend::copy_text lands.
-fn copy_text_via_os(_text: &str) -> Result<(), String> {
-    Err("text clipboard hook pending platform merge".into())
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct StyledAnnotation {
     annotation: Annotation,
@@ -758,7 +753,7 @@ impl Overlay {
         }
         let rgba = self.image.get_pixel(px, py).0;
         let hex = format_hex_rgb(rgba);
-        match copy_text_via_os(&hex) {
+        match self.clipboard.copy_text(&hex) {
             Ok(()) => self.status = Some(format!("{} {hex}", s.status_copied_color)),
             Err(_) => self.status = Some(format!("{}: {hex}", s.status_copy_text_failed)),
         }
@@ -773,7 +768,7 @@ impl Overlay {
         match save_result {
             Ok(()) => {
                 let path_str = output_path.to_string_lossy().to_string();
-                match copy_text_via_os(&path_str) {
+                match self.clipboard.copy_text(&path_str) {
                     Ok(()) => {
                         self.status = Some(format!("{} {path_str}", s.status_copied_path));
                         self.release_resources();
