@@ -1,4 +1,5 @@
 pub mod i18n;
+pub mod tray;
 
 pub use i18n::{strings, Lang};
 
@@ -110,6 +111,106 @@ pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Re
         options,
         Box::new(move |_cc| Ok(Box::new(Overlay::new_with_lang(image, lang)))),
     )
+}
+
+pub fn launch_settings(
+    lang: Lang,
+    current_hotkey: String,
+    config_path: String,
+    wayland_note: Option<String>,
+) -> eframe::Result<Option<String>> {
+    use std::sync::{Arc, Mutex};
+
+    let s = strings(lang);
+    let saved_hotkey: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let saved_handle = Arc::clone(&saved_hotkey);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([420.0, 220.0])
+        .with_resizable(false)
+        .with_always_on_top();
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport,
+        ..Default::default()
+    };
+
+    struct SettingsApp {
+        lang: Lang,
+        hotkey: String,
+        config_path: String,
+        wayland_note: Option<String>,
+        saved: Arc<Mutex<Option<String>>>,
+    }
+
+    impl eframe::App for SettingsApp {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            let ctx = ui.ctx().clone();
+            let s = strings(self.lang);
+            if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.heading(s.settings_title);
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(s.settings_hotkey_label);
+                        ui.add(egui::TextEdit::singleline(&mut self.hotkey).desired_width(220.0));
+                    });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(s.settings_config_path_label);
+                        ui.monospace(&self.config_path);
+                    });
+
+                    if let Some(note) = &self.wayland_note {
+                        ui.add_space(8.0);
+                        ui.label(note);
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(s.settings_save).clicked() {
+                            let trimmed = self.hotkey.trim();
+                            if !trimmed.is_empty() {
+                                if let Ok(mut guard) = self.saved.lock() {
+                                    *guard = Some(trimmed.to_string());
+                                }
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        if ui.button(s.settings_close).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    eframe::run_native(
+        s.settings_title,
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(SettingsApp {
+                lang,
+                hotkey: current_hotkey,
+                config_path,
+                wayland_note,
+                saved: saved_handle,
+            }))
+        }),
+    )?;
+
+    let result = saved_hotkey.lock().ok().and_then(|mut g| g.take());
+    Ok(result)
 }
 
 fn stitch_monitors(mut monitors: Vec<MonitorCapture>) -> RgbaImage {

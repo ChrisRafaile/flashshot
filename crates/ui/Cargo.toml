@@ -9,3 +9,8 @@ flashshot-core = { path = "../core" }
 flashshot-platform = { path = "../platform" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tray-icon = { version = "0.29", default-features = false }
