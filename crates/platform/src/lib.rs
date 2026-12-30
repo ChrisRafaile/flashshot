@@ -25,6 +25,9 @@ pub fn bgra_to_rgba(bytes: &mut [u8]) {
     }
 }
 
+pub mod autostart;
+pub mod hotkey;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
