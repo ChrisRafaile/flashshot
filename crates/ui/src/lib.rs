@@ -1,7 +1,13 @@
+pub mod i18n;
+
+pub use i18n::{strings, Lang};
+
 use eframe::egui;
 use flashshot_core::{Annotation, CaptureRegion, Tool};
 use flashshot_platform::{ClipboardBackend, MonitorCapture, SystemClipboard};
 use image::{imageops, RgbaImage};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const COLOR_PRESETS: [[u8; 4]; 6] = [
     [239, 68, 68, 255],  // Red
@@ -12,19 +18,22 @@ const COLOR_PRESETS: [[u8; 4]; 6] = [
     [0, 0, 0, 255],
 ];
 
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 const CENSOR_COLOR: [u8; 4] = [0, 0, 0, 255];
+const HIGHLIGHTER_ALPHA: u8 = 96;
 const SELECTION_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(96, 165, 250);
 const DIM_OVERLAY_COLOR: egui::Color32 = egui::Color32::from_rgba_premultiplied(0, 0, 0, 110);
 const TOOLBAR_MARGIN: f32 = 8.0;
 const EDGE_PADDING: f32 = 8.0;
+const DEFAULT_THICKNESS: f32 = 3.0;
+const MIN_THICKNESS: f32 = 1.0;
+const MAX_THICKNESS: f32 = 24.0;
+const FREEHAND_MIN_DIST_SQ: f32 = 2.25;
 
 #[derive(Clone, Debug, PartialEq)]
 struct StyledAnnotation {
     annotation: Annotation,
     color: [u8; 4],
+    thickness: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,9 +42,14 @@ enum ShortcutAction {
     Copy,
     Save,
     Undo,
+    Redo,
 }
 
 pub fn launch(monitors: Vec<MonitorCapture>) -> eframe::Result {
+    launch_with_lang(monitors, Lang::detect())
+}
+
+pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Result {
     // Drop raw monitor capture buffers immediately after stitching to minimize peak RAM.
     let image = stitch_monitors(monitors);
     let options = eframe::NativeOptions {
@@ -49,7 +63,7 @@ pub fn launch(monitors: Vec<MonitorCapture>) -> eframe::Result {
     eframe::run_native(
         "flashshot",
         options,
-        Box::new(move |_cc| Ok(Box::new(Overlay::new(image)))),
+        Box::new(move |_cc| Ok(Box::new(Overlay::new_with_lang(image, lang)))),
     )
 }
 
@@ -169,13 +183,16 @@ fn toolbar_pos(
     egui::pos2(x, y)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_shortcut(
     escape: bool,
     enter: bool,
     ctrl: bool,
+    shift: bool,
     c: bool,
     s: bool,
     z: bool,
+    y: bool,
     wants_keyboard: bool,
 ) -> Option<ShortcutAction> {
     if escape {
@@ -189,6 +206,8 @@ fn resolve_shortcut(
     }
     if enter || (ctrl && c) {
         Some(ShortcutAction::Copy)
+    } else if ctrl && (y || (shift && z)) {
+        Some(ShortcutAction::Redo)
     } else if ctrl && z {
         Some(ShortcutAction::Undo)
     } else {
@@ -208,11 +227,33 @@ fn translate_annotation(annotation: &Annotation, dx: f32, dy: f32) -> Annotation
             width: region.width,
             height: region.height,
         }),
+        Annotation::Ellipse(region) => Annotation::Ellipse(CaptureRegion {
+            x: region.x + dx,
+            y: region.y + dy,
+            width: region.width,
+            height: region.height,
+        }),
         Annotation::Text { at, text } => Annotation::Text {
             at: (at.0 + dx, at.1 + dy),
             text: text.clone(),
         },
+        Annotation::Pen { points } => Annotation::Pen {
+            points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+        },
+        Annotation::Highlighter { points } => Annotation::Highlighter {
+            points: points.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+        },
+        Annotation::Step { at, number } => Annotation::Step {
+            at: (at.0 + dx, at.1 + dy),
+            number: *number,
+        },
         Annotation::Pixelate(region) => Annotation::Pixelate(CaptureRegion {
+            x: region.x + dx,
+            y: region.y + dy,
+            width: region.width,
+            height: region.height,
+        }),
+        Annotation::Blur(region) => Annotation::Blur(CaptureRegion {
             x: region.x + dx,
             y: region.y + dy,
             width: region.width,
@@ -225,6 +266,22 @@ fn translate_annotation(annotation: &Annotation, dx: f32, dy: f32) -> Annotation
             height: region.height,
         }),
     }
+}
+
+fn pixelate_block_size(thickness: f32) -> u32 {
+    (thickness * 2.5).round().clamp(4.0, 48.0) as u32
+}
+
+fn blur_radius(thickness: f32) -> usize {
+    (thickness * 1.5).round().clamp(2.0, 24.0) as usize
+}
+
+fn highlighter_width(thickness: f32) -> f32 {
+    (thickness * 4.0).clamp(8.0, 48.0)
+}
+
+fn step_radius(thickness: f32) -> f32 {
+    (12.0 + thickness * 0.6).clamp(12.0, 26.0)
 }
 
 fn render_export(
@@ -255,12 +312,33 @@ fn apply_annotations_to_image(
 ) {
     for styled in annotations {
         let translated = translate_annotation(&styled.annotation, offset.0, offset.1);
+        let stroke = styled.thickness.round().clamp(MIN_THICKNESS, MAX_THICKNESS) as i32;
         match translated {
-            Annotation::Pixelate(region) => apply_pixelate(output, region),
+            Annotation::Pixelate(region) => {
+                apply_pixelate(output, region, pixelate_block_size(styled.thickness));
+            }
+            Annotation::Blur(region) => {
+                apply_blur(output, region, blur_radius(styled.thickness));
+            }
             Annotation::Censor(region) => fill_region(output, region, CENSOR_COLOR),
-            Annotation::Rectangle(region) => outline_region(output, region, styled.color, 3),
-            Annotation::Arrow { from, to } => draw_arrow(output, from, to, styled.color),
+            Annotation::Rectangle(region) => outline_region(output, region, styled.color, stroke),
+            Annotation::Ellipse(region) => draw_ellipse(output, region, styled.color, stroke),
+            Annotation::Arrow { from, to } => draw_arrow(output, from, to, styled.color, stroke),
             Annotation::Text { at, text } => draw_text(output, at, &text, styled.color),
+            Annotation::Pen { points } => draw_polyline(output, &points, styled.color, stroke),
+            Annotation::Highlighter { points } => {
+                let width = highlighter_width(styled.thickness).round() as i32;
+                draw_highlighter(output, &points, styled.color, width);
+            }
+            Annotation::Step { at, number } => {
+                draw_step(
+                    output,
+                    at,
+                    number,
+                    styled.color,
+                    step_radius(styled.thickness),
+                );
+            }
         }
     }
 }
@@ -268,12 +346,16 @@ fn apply_annotations_to_image(
 struct Overlay {
     image: RgbaImage,
     texture: Option<egui::TextureHandle>,
+    lang: Lang,
     tool: Tool,
     active_color: [u8; 4],
+    thickness: f32,
     selection: Option<CaptureRegion>,
     drag_start: Option<(f32, f32)>,
     drag_current: Option<(f32, f32)>,
+    freehand_points: Vec<(f32, f32)>,
     annotations: Vec<StyledAnnotation>,
+    redo_stack: Vec<StyledAnnotation>,
     text_input: String,
     clipboard: SystemClipboard,
     toolbar_size: egui::Vec2,
@@ -282,19 +364,28 @@ struct Overlay {
 }
 
 impl Overlay {
+    #[cfg(test)]
     fn new(image: RgbaImage) -> Self {
+        Self::new_with_lang(image, Lang::En)
+    }
+
+    fn new_with_lang(image: RgbaImage, lang: Lang) -> Self {
         Self {
             image,
             texture: None,
+            lang,
             tool: Tool::Select,
             active_color: COLOR_PRESETS[0],
+            thickness: DEFAULT_THICKNESS,
             selection: None,
             drag_start: None,
             drag_current: None,
+            freehand_points: Vec::new(),
             annotations: Vec::new(),
-            text_input: "Text".into(),
+            redo_stack: Vec::new(),
+            text_input: strings(lang).default_text.into(),
             clipboard: SystemClipboard,
-            toolbar_size: egui::vec2(520.0, 38.0),
+            toolbar_size: egui::vec2(640.0, 68.0),
             finished: false,
             status: None,
         }
@@ -304,8 +395,35 @@ impl Overlay {
         render_export(&self.image, self.selection, &self.annotations)
     }
 
+    fn push_annotation(&mut self, styled: StyledAnnotation) {
+        self.redo_stack.clear();
+        self.annotations.push(styled);
+    }
+
+    fn next_step_number(&self) -> u32 {
+        self.annotations
+            .iter()
+            .filter(|item| matches!(item.annotation, Annotation::Step { .. }))
+            .count() as u32
+            + 1
+    }
+
     fn undo(&mut self) -> bool {
-        self.annotations.pop().is_some()
+        if let Some(last) = self.annotations.pop() {
+            self.redo_stack.push(last);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self) -> bool {
+        if let Some(item) = self.redo_stack.pop() {
+            self.annotations.push(item);
+            true
+        } else {
+            false
+        }
     }
 
     fn release_resources(&mut self) {
@@ -313,6 +431,10 @@ impl Overlay {
         self.image = RgbaImage::new(0, 0);
         self.annotations.clear();
         self.annotations.shrink_to_fit();
+        self.redo_stack.clear();
+        self.redo_stack.shrink_to_fit();
+        self.freehand_points.clear();
+        self.freehand_points.shrink_to_fit();
         self.drag_start = None;
         self.drag_current = None;
         self.finished = true;
@@ -324,18 +446,19 @@ impl Overlay {
     }
 
     fn finish(&mut self, ctx: &egui::Context, save: bool) {
+        let s = strings(self.lang);
         let exported = self.export_image();
         let result = if save {
             let output_path = default_output_path();
             exported
                 .save(&output_path)
-                .map_err(|error| format!("Save failed: {error}"))
-                .map(|()| format!("Saved {}", output_path.display()))
+                .map_err(|error| format!("{}: {error}", s.status_save_failed))
+                .map(|()| format!("{} {}", s.status_saved, output_path.display()))
         } else {
             self.clipboard
                 .copy_image(&exported)
-                .map_err(|error| format!("Copy failed: {error}"))
-                .map(|()| "Copied selection".into())
+                .map_err(|error| format!("{}: {error}", s.status_copy_failed))
+                .map(|()| s.status_copied.into())
         };
         drop(exported);
         match result {
@@ -397,16 +520,29 @@ impl Overlay {
                 to: current,
             },
             Tool::Rectangle => Annotation::Rectangle(region),
+            Tool::Ellipse => Annotation::Ellipse(region),
             Tool::Text => Annotation::Text {
                 at: start,
                 text: self.text_input.clone(),
             },
+            Tool::Pen => Annotation::Pen {
+                points: self.freehand_points.clone(),
+            },
+            Tool::Highlighter => Annotation::Highlighter {
+                points: self.freehand_points.clone(),
+            },
+            Tool::Step => Annotation::Step {
+                at: current,
+                number: self.next_step_number(),
+            },
             Tool::Pixelate => Annotation::Pixelate(region),
+            Tool::Blur => Annotation::Blur(region),
             Tool::Censor => Annotation::Censor(region),
         };
         Some(StyledAnnotation {
             annotation,
             color: self.active_color,
+            thickness: self.thickness,
         })
     }
 
@@ -414,13 +550,16 @@ impl Overlay {
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         let action = ctx.input(|input| {
             let ctrl = input.modifiers.ctrl || input.modifiers.command;
+            let shift = input.modifiers.shift;
             resolve_shortcut(
                 input.key_pressed(egui::Key::Escape),
                 input.key_pressed(egui::Key::Enter),
                 ctrl,
+                shift,
                 input.key_pressed(egui::Key::C),
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::Z),
+                input.key_pressed(egui::Key::Y),
                 wants_keyboard,
             )
         });
@@ -430,6 +569,9 @@ impl Overlay {
             Some(ShortcutAction::Save) => self.finish(ctx, true),
             Some(ShortcutAction::Undo) => {
                 self.undo();
+            }
+            Some(ShortcutAction::Redo) => {
+                self.redo();
             }
             None => {}
         }
@@ -441,105 +583,154 @@ impl Overlay {
         viewport: egui::Rect,
         sel_screen_rect: Option<egui::Rect>,
     ) {
+        let s = strings(self.lang);
         let pos = toolbar_pos(sel_screen_rect, self.toolbar_size, viewport);
         let area = egui::Area::new(egui::Id::unique("flashshot_floating_toolbar"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 28, 232))
+                    .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 28, 236))
                     .stroke(egui::Stroke::new(
                         1.0,
                         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
                     ))
                     .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
-                        ui.horizontal(|ui| {
-                            for (tool, label) in [
-                                (Tool::Select, "Select"),
-                                (Tool::Arrow, "Arrow"),
-                                (Tool::Rectangle, "Rect"),
-                                (Tool::Text, "Text"),
-                                (Tool::Pixelate, "Pixel"),
-                                (Tool::Censor, "Censor"),
-                            ] {
-                                let selected = self.tool == tool;
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.tool = tool;
+                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                for (tool, label) in [
+                                    (Tool::Select, s.tool_select),
+                                    (Tool::Arrow, s.tool_arrow),
+                                    (Tool::Rectangle, s.tool_rect),
+                                    (Tool::Ellipse, s.tool_ellipse),
+                                    (Tool::Text, s.tool_text),
+                                    (Tool::Pen, s.tool_pen),
+                                    (Tool::Highlighter, s.tool_highlighter),
+                                    (Tool::Step, s.tool_step),
+                                    (Tool::Pixelate, s.tool_pixelate),
+                                    (Tool::Blur, s.tool_blur),
+                                    (Tool::Censor, s.tool_censor),
+                                ] {
+                                    let selected = self.tool == tool;
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        self.tool = tool;
+                                    }
                                 }
-                            }
 
-                            if self.tool == Tool::Text {
-                                ui.separator();
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.text_input)
-                                        .desired_width(92.0)
-                                        .hint_text("Label"),
-                                );
-                            }
-
-                            ui.separator();
-
-                            for preset in COLOR_PRESETS {
-                                let swatch = egui::Color32::from_rgba_unmultiplied(
-                                    preset[0], preset[1], preset[2], preset[3],
-                                );
-                                let is_active = self.active_color == preset;
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(16.0, 16.0),
-                                    egui::Sense::click(),
-                                );
-                                ui.painter().circle_filled(rect.center(), 6.5, swatch);
-                                if is_active {
-                                    ui.painter().circle_stroke(
-                                        rect.center(),
-                                        8.0,
-                                        egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                if self.tool == Tool::Text {
+                                    ui.separator();
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.text_input)
+                                            .desired_width(92.0)
+                                            .hint_text(s.text_hint),
                                     );
                                 }
-                                if resp.clicked() {
-                                    self.active_color = preset;
+                            });
+
+                            ui.horizontal(|ui| {
+                                for preset in COLOR_PRESETS {
+                                    let swatch = egui::Color32::from_rgba_unmultiplied(
+                                        preset[0], preset[1], preset[2], preset[3],
+                                    );
+                                    let is_active = self.active_color == preset;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 16.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().circle_filled(rect.center(), 6.5, swatch);
+                                    if is_active {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            8.0,
+                                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        self.active_color = preset;
+                                    }
                                 }
-                            }
-                            let mut picker = egui::Color32::from_rgba_unmultiplied(
-                                self.active_color[0],
-                                self.active_color[1],
-                                self.active_color[2],
-                                self.active_color[3],
-                            );
-                            if ui.color_edit_button_srgba(&mut picker).changed() {
-                                self.active_color = picker.to_srgba_unmultiplied();
-                            }
+                                let mut picker = egui::Color32::from_rgba_unmultiplied(
+                                    self.active_color[0],
+                                    self.active_color[1],
+                                    self.active_color[2],
+                                    self.active_color[3],
+                                );
+                                if ui.color_edit_button_srgba(&mut picker).changed() {
+                                    self.active_color = picker.to_srgba_unmultiplied();
+                                }
 
-                            ui.separator();
-
-                            let can_undo = !self.annotations.is_empty();
-                            if ui
-                                .add_enabled(can_undo, egui::Button::new("Undo"))
-                                .on_hover_text("Ctrl+Z")
-                                .clicked()
-                            {
-                                self.undo();
-                            }
-
-                            ui.separator();
-
-                            if ui.button("Copy").on_hover_text("Enter / Ctrl+C").clicked() {
-                                self.finish(ctx, false);
-                            }
-                            if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
-                                self.finish(ctx, true);
-                            }
-                            if ui.button("Esc").on_hover_text("Cancel").clicked() {
-                                self.cancel(ctx);
-                            }
-
-                            if let Some(status) = &self.status {
                                 ui.separator();
-                                ui.colored_label(egui::Color32::LIGHT_RED, status);
-                            }
+
+                                let size_tooltip = match self.tool {
+                                    Tool::Pixelate => s.size_tooltip_pixel,
+                                    Tool::Blur => s.size_tooltip_blur,
+                                    _ => s.size_tooltip_stroke,
+                                };
+                                ui.label(s.size_label).on_hover_text(size_tooltip);
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.thickness,
+                                        MIN_THICKNESS..=MAX_THICKNESS,
+                                    )
+                                    .step_by(1.0)
+                                    .show_value(true)
+                                    .trailing_fill(true),
+                                )
+                                .on_hover_text(size_tooltip);
+
+                                ui.separator();
+
+                                let can_undo = !self.annotations.is_empty();
+                                if ui
+                                    .add_enabled(can_undo, egui::Button::new(s.undo))
+                                    .on_hover_text(s.undo_tooltip)
+                                    .clicked()
+                                {
+                                    self.undo();
+                                }
+                                let can_redo = !self.redo_stack.is_empty();
+                                if ui
+                                    .add_enabled(can_redo, egui::Button::new(s.redo))
+                                    .on_hover_text(s.redo_tooltip)
+                                    .clicked()
+                                {
+                                    self.redo();
+                                }
+
+                                ui.separator();
+
+                                if ui
+                                    .button(self.lang.code())
+                                    .on_hover_text(s.lang_tooltip)
+                                    .clicked()
+                                {
+                                    self.lang = self.lang.toggle();
+                                }
+
+                                ui.separator();
+
+                                if ui.button(s.copy).on_hover_text(s.copy_tooltip).clicked() {
+                                    self.finish(ctx, false);
+                                }
+                                if ui.button(s.save).on_hover_text(s.save_tooltip).clicked() {
+                                    self.finish(ctx, true);
+                                }
+                                if ui
+                                    .button(s.cancel)
+                                    .on_hover_text(s.cancel_tooltip)
+                                    .clicked()
+                                {
+                                    self.cancel(ctx);
+                                }
+
+                                if let Some(status) = &self.status {
+                                    ui.separator();
+                                    ui.colored_label(egui::Color32::LIGHT_RED, status);
+                                }
+                            });
                         });
                     });
             });
@@ -586,16 +777,61 @@ impl eframe::App for Overlay {
             );
         }
 
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let pt = self.image_point(pos, rect);
+                match self.tool {
+                    Tool::Step => {
+                        let number = self.next_step_number();
+                        self.push_annotation(StyledAnnotation {
+                            annotation: Annotation::Step { at: pt, number },
+                            color: self.active_color,
+                            thickness: self.thickness,
+                        });
+                    }
+                    Tool::Text => {
+                        self.push_annotation(StyledAnnotation {
+                            annotation: Annotation::Text {
+                                at: pt,
+                                text: self.text_input.clone(),
+                            },
+                            color: self.active_color,
+                            thickness: self.thickness,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         if response.drag_started() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let pt = self.image_point(pos, rect);
                 self.drag_start = Some(pt);
                 self.drag_current = Some(pt);
+                if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
+                    self.freehand_points.clear();
+                    self.freehand_points.push(pt);
+                }
             }
         }
         if response.dragged() {
             if let Some(pos) = response.interact_pointer_pos() {
-                self.drag_current = Some(self.image_point(pos, rect));
+                let pt = self.image_point(pos, rect);
+                self.drag_current = Some(pt);
+                if matches!(self.tool, Tool::Pen | Tool::Highlighter) {
+                    let push = match self.freehand_points.last() {
+                        Some(last) => {
+                            let dx = pt.0 - last.0;
+                            let dy = pt.1 - last.1;
+                            dx * dx + dy * dy >= FREEHAND_MIN_DIST_SQ
+                        }
+                        None => true,
+                    };
+                    if push {
+                        self.freehand_points.push(pt);
+                    }
+                }
             }
         }
         if response.drag_stopped() {
@@ -611,35 +847,85 @@ impl eframe::App for Overlay {
                             self.selection = Some(region);
                         }
                     }
-                    Tool::Arrow => self.annotations.push(StyledAnnotation {
+                    Tool::Arrow => self.push_annotation(StyledAnnotation {
                         annotation: Annotation::Arrow {
                             from: start,
                             to: end,
                         },
                         color: self.active_color,
+                        thickness: self.thickness,
                     }),
-                    Tool::Rectangle => self.annotations.push(StyledAnnotation {
+                    Tool::Rectangle => self.push_annotation(StyledAnnotation {
                         annotation: Annotation::Rectangle(region),
                         color: self.active_color,
+                        thickness: self.thickness,
                     }),
-                    Tool::Text => self.annotations.push(StyledAnnotation {
+                    Tool::Ellipse => self.push_annotation(StyledAnnotation {
+                        annotation: Annotation::Ellipse(region),
+                        color: self.active_color,
+                        thickness: self.thickness,
+                    }),
+                    Tool::Text => self.push_annotation(StyledAnnotation {
                         annotation: Annotation::Text {
                             at: start,
                             text: self.text_input.clone(),
                         },
                         color: self.active_color,
+                        thickness: self.thickness,
                     }),
-                    Tool::Pixelate => self.annotations.push(StyledAnnotation {
+                    Tool::Pen => {
+                        let mut points = std::mem::take(&mut self.freehand_points);
+                        if points.last().copied() != Some(end) {
+                            points.push(end);
+                        }
+                        if !points.is_empty() {
+                            self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Pen { points },
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            });
+                        }
+                    }
+                    Tool::Highlighter => {
+                        let mut points = std::mem::take(&mut self.freehand_points);
+                        if points.last().copied() != Some(end) {
+                            points.push(end);
+                        }
+                        if !points.is_empty() {
+                            self.push_annotation(StyledAnnotation {
+                                annotation: Annotation::Highlighter { points },
+                                color: self.active_color,
+                                thickness: self.thickness,
+                            });
+                        }
+                    }
+                    Tool::Step => {
+                        let number = self.next_step_number();
+                        self.push_annotation(StyledAnnotation {
+                            annotation: Annotation::Step { at: end, number },
+                            color: self.active_color,
+                            thickness: self.thickness,
+                        });
+                    }
+                    Tool::Pixelate => self.push_annotation(StyledAnnotation {
                         annotation: Annotation::Pixelate(region),
                         color: self.active_color,
+                        thickness: self.thickness,
                     }),
-                    Tool::Censor => self.annotations.push(StyledAnnotation {
+                    Tool::Blur => self.push_annotation(StyledAnnotation {
+                        annotation: Annotation::Blur(region),
+                        color: self.active_color,
+                        thickness: self.thickness,
+                    }),
+                    Tool::Censor => self.push_annotation(StyledAnnotation {
                         annotation: Annotation::Censor(region),
                         color: self.active_color,
+                        thickness: self.thickness,
                     }),
                 }
             } else {
                 self.drag_current = None;
+                self.freehand_points.clear();
             }
         }
 
@@ -705,6 +991,19 @@ fn paint_dimmed_surround(painter: &egui::Painter, viewport: egui::Rect, sel: egu
     }
 }
 
+fn ellipse_points_screen(rect: egui::Rect, segments: usize) -> Vec<egui::Pos2> {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    let rx = rect.width() * 0.5;
+    let ry = rect.height() * 0.5;
+    (0..segments)
+        .map(|i| {
+            let theta = std::f32::consts::TAU * (i as f32 / segments as f32);
+            egui::pos2(cx + rx * theta.cos(), cy + ry * theta.sin())
+        })
+        .collect()
+}
+
 fn paint_annotation(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -731,21 +1030,32 @@ fn paint_annotation(
         styled.color[2],
         styled.color[3],
     );
+    let stroke_width = styled.thickness.clamp(MIN_THICKNESS, MAX_THICKNESS);
     match &styled.annotation {
         Annotation::Arrow { from, to } => {
             painter.arrow(
                 point(*from),
                 point(*to) - point(*from),
-                egui::Stroke::new(3.0, color),
+                egui::Stroke::new(stroke_width, color),
             );
         }
         Annotation::Rectangle(region) => {
             painter.rect_stroke(
                 box_rect(region),
                 0.0,
-                egui::Stroke::new(3.0, color),
+                egui::Stroke::new(stroke_width, color),
                 egui::StrokeKind::Inside,
             );
+        }
+        Annotation::Ellipse(region) => {
+            let r = box_rect(region);
+            if r.width() > 0.5 && r.height() > 0.5 {
+                let pts = ellipse_points_screen(r, 48);
+                painter.add(egui::Shape::closed_line(
+                    pts,
+                    egui::Stroke::new(stroke_width, color),
+                ));
+            }
         }
         Annotation::Text { at, text } => {
             painter.text(
@@ -754,6 +1064,55 @@ fn paint_annotation(
                 text,
                 egui::FontId::proportional(24.0),
                 color,
+            );
+        }
+        Annotation::Pen { points } => {
+            if points.len() == 1 {
+                painter.circle_filled(point(points[0]), (stroke_width * 0.5).max(1.0), color);
+            } else if points.len() >= 2 {
+                let screen_pts: Vec<egui::Pos2> = points.iter().copied().map(point).collect();
+                painter.add(egui::Shape::line(
+                    screen_pts,
+                    egui::Stroke::new(stroke_width, color),
+                ));
+            }
+        }
+        Annotation::Highlighter { points } => {
+            let hi_color = egui::Color32::from_rgba_unmultiplied(
+                styled.color[0],
+                styled.color[1],
+                styled.color[2],
+                HIGHLIGHTER_ALPHA,
+            );
+            let hi_width = highlighter_width(styled.thickness);
+            if points.len() == 1 {
+                painter.circle_filled(point(points[0]), hi_width * 0.5, hi_color);
+            } else if points.len() >= 2 {
+                let screen_pts: Vec<egui::Pos2> = points.iter().copied().map(point).collect();
+                painter.add(egui::Shape::line(
+                    screen_pts,
+                    egui::Stroke::new(hi_width, hi_color),
+                ));
+            }
+        }
+        Annotation::Step { at, number } => {
+            let center = point(*at);
+            let radius = step_radius(styled.thickness);
+            let text_color = contrast_text_color(styled.color);
+            let text_c32 = egui::Color32::from_rgba_unmultiplied(
+                text_color[0],
+                text_color[1],
+                text_color[2],
+                text_color[3],
+            );
+            painter.circle_filled(center, radius, color);
+            painter.circle_stroke(center, radius, egui::Stroke::new(1.5, text_c32));
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                number.to_string(),
+                egui::FontId::proportional((radius * 1.15).max(12.0)),
+                text_c32,
             );
         }
         Annotation::Pixelate(region) => {
@@ -773,13 +1132,39 @@ fn paint_annotation(
                 egui::StrokeKind::Inside,
             );
         }
+        Annotation::Blur(region) => {
+            let r = box_rect(region);
+            painter.rect_filled(
+                r,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(210, 225, 245, 95),
+            );
+            painter.rect_stroke(
+                r,
+                0.0,
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
         Annotation::Censor(region) => {
             painter.rect_filled(box_rect(region), 0.0, egui::Color32::BLACK);
         }
     }
 }
 
-fn apply_pixelate(image: &mut RgbaImage, region: CaptureRegion) {
+fn contrast_text_color(bg: [u8; 4]) -> [u8; 4] {
+    let luminance = 0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32;
+    if luminance > 150.0 {
+        [0, 0, 0, 255]
+    } else {
+        [255, 255, 255, 255]
+    }
+}
+
+fn apply_pixelate(image: &mut RgbaImage, region: CaptureRegion, block_size: u32) {
     let x = region.x.max(0.0) as u32;
     let y = region.y.max(0.0) as u32;
     let width = (region.width as u32).min(image.width().saturating_sub(x));
@@ -787,15 +1172,111 @@ fn apply_pixelate(image: &mut RgbaImage, region: CaptureRegion) {
     if width == 0 || height == 0 {
         return;
     }
+    let block = block_size.max(2);
     let crop = imageops::crop_imm(image, x, y, width, height).to_image();
     let tiny = imageops::resize(
         &crop,
-        (width / 12).max(1),
-        (height / 12).max(1),
+        (width / block).max(1),
+        (height / block).max(1),
         imageops::FilterType::Nearest,
     );
     let mosaic = imageops::resize(&tiny, width, height, imageops::FilterType::Nearest);
     imageops::replace(image, &mosaic, x as i64, y as i64);
+}
+
+fn box_blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
+    let max_x = width - 1;
+    for y in 0..height {
+        let row_offset = y * width * 4;
+        let mut sums = [0u32; 4];
+        let window = (radius * 2 + 1) as u32;
+        for i in 0..=radius {
+            let idx = row_offset + i.min(max_x) * 4;
+            for c in 0..4 {
+                sums[c] += src[idx + c] as u32;
+            }
+        }
+        for i in 1..=radius {
+            let _ = i;
+            let idx = row_offset;
+            for c in 0..4 {
+                sums[c] += src[idx + c] as u32;
+            }
+        }
+        for x in 0..width {
+            let out_idx = row_offset + x * 4;
+            for c in 0..4 {
+                dst[out_idx + c] = ((sums[c] + window / 2) / window) as u8;
+            }
+            let remove_x = x.saturating_sub(radius);
+            let add_x = (x + radius + 1).min(max_x);
+            let rem_idx = row_offset + remove_x * 4;
+            let add_idx = row_offset + add_x * 4;
+            for c in 0..4 {
+                sums[c] = sums[c] + src[add_idx + c] as u32 - src[rem_idx + c] as u32;
+            }
+        }
+    }
+}
+
+fn box_blur_vertical(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
+    let max_y = height - 1;
+    let stride = width * 4;
+    let window = (radius * 2 + 1) as u32;
+    for x in 0..width {
+        let col_offset = x * 4;
+        let mut sums = [0u32; 4];
+        for i in 0..=radius {
+            let idx = i.min(max_y) * stride + col_offset;
+            for c in 0..4 {
+                sums[c] += src[idx + c] as u32;
+            }
+        }
+        for _ in 1..=radius {
+            let idx = col_offset;
+            for c in 0..4 {
+                sums[c] += src[idx + c] as u32;
+            }
+        }
+        for y in 0..height {
+            let out_idx = y * stride + col_offset;
+            for c in 0..4 {
+                dst[out_idx + c] = ((sums[c] + window / 2) / window) as u8;
+            }
+            let remove_y = y.saturating_sub(radius);
+            let add_y = (y + radius + 1).min(max_y);
+            let rem_idx = remove_y * stride + col_offset;
+            let add_idx = add_y * stride + col_offset;
+            for c in 0..4 {
+                sums[c] = sums[c] + src[add_idx + c] as u32 - src[rem_idx + c] as u32;
+            }
+        }
+    }
+}
+
+fn apply_blur(image: &mut RgbaImage, region: CaptureRegion, radius: usize) {
+    let x = (region.x.floor().max(0.0) as u32).min(image.width());
+    let y = (region.y.floor().max(0.0) as u32).min(image.height());
+    let right = ((region.x + region.width).ceil().max(0.0) as u32).min(image.width());
+    let bottom = ((region.y + region.height).ceil().max(0.0) as u32).min(image.height());
+    let width = right.saturating_sub(x) as usize;
+    let height = bottom.saturating_sub(y) as usize;
+    if width < 2 || height < 2 || radius == 0 {
+        return;
+    }
+    let effective_radius = radius.min(width.max(height));
+    let mut buf_a = imageops::crop_imm(image, x, y, width as u32, height as u32)
+        .to_image()
+        .into_raw();
+    let mut buf_b = vec![0u8; buf_a.len()];
+    // Three separable box-blur passes approximate a smooth Gaussian blur.
+    for _ in 0..3 {
+        box_blur_horizontal(&buf_a, &mut buf_b, width, height, effective_radius);
+        box_blur_vertical(&buf_b, &mut buf_a, width, height, effective_radius);
+    }
+    if let Some(blurred) = RgbaImage::from_raw(width as u32, height as u32, buf_a) {
+        imageops::replace(image, &blurred, x as i64, y as i64);
+    }
 }
 
 fn fill_region(image: &mut RgbaImage, region: CaptureRegion, color: [u8; 4]) {
@@ -810,21 +1291,38 @@ fn fill_region(image: &mut RgbaImage, region: CaptureRegion, color: [u8; 4]) {
     }
 }
 
+fn blend_pixel(image: &mut RgbaImage, px: u32, py: u32, color: [u8; 4], alpha: u8) {
+    let dst = image.get_pixel(px, py).0;
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let out = [
+        ((color[0] as u32 * a + dst[0] as u32 * inv + 127) / 255) as u8,
+        ((color[1] as u32 * a + dst[1] as u32 * inv + 127) / 255) as u8,
+        ((color[2] as u32 * a + dst[2] as u32 * inv + 127) / 255) as u8,
+        dst[3].max(alpha),
+    ];
+    image.put_pixel(px, py, image::Rgba(out));
+}
+
 fn draw_text(image: &mut RgbaImage, at: (f32, f32), text: &str, color: [u8; 4]) {
-    const SCALE: f32 = 3.0;
+    draw_text_scaled(image, at, text, color, 3.0);
+}
+
+fn draw_text_scaled(image: &mut RgbaImage, at: (f32, f32), text: &str, color: [u8; 4], scale: f32) {
+    let advance = scale * 6.0;
     for (index, character) in text.chars().enumerate() {
         let rows = glyph(character.to_ascii_uppercase());
-        let origin_x = at.0 + index as f32 * 18.0;
+        let origin_x = at.0 + index as f32 * advance;
         for (row, bits) in rows.into_iter().enumerate() {
             for column in 0..5 {
                 if bits & (1 << (4 - column)) != 0 {
                     fill_region(
                         image,
                         CaptureRegion {
-                            x: origin_x + column as f32 * SCALE,
-                            y: at.1 + row as f32 * SCALE,
-                            width: SCALE,
-                            height: SCALE,
+                            x: origin_x + column as f32 * scale,
+                            y: at.1 + row as f32 * scale,
+                            width: scale,
+                            height: scale,
                         },
                         color,
                     );
@@ -890,8 +1388,166 @@ fn outline_region(image: &mut RgbaImage, region: CaptureRegion, color: [u8; 4], 
     draw_thick_line(image, (x0, y1), (x0, y0), color, thickness);
 }
 
-fn draw_arrow(image: &mut RgbaImage, from: (f32, f32), to: (f32, f32), color: [u8; 4]) {
-    draw_thick_line(image, from, to, color, 3);
+fn draw_ellipse(image: &mut RgbaImage, region: CaptureRegion, color: [u8; 4], thickness: i32) {
+    let rx = region.width * 0.5;
+    let ry = region.height * 0.5;
+    if rx < 0.5 || ry < 0.5 {
+        return;
+    }
+    let cx = region.x + rx;
+    let cy = region.y + ry;
+    let perimeter = std::f32::consts::TAU * ((rx * rx + ry * ry) * 0.5).sqrt();
+    let segments = (perimeter * 0.5).ceil().clamp(24.0, 256.0) as usize;
+    let mut prev = (cx + rx, cy);
+    for i in 1..=segments {
+        let theta = std::f32::consts::TAU * (i as f32 / segments as f32);
+        let curr = (cx + rx * theta.cos(), cy + ry * theta.sin());
+        draw_thick_line(image, prev, curr, color, thickness);
+        prev = curr;
+    }
+}
+
+fn draw_polyline(image: &mut RgbaImage, points: &[(f32, f32)], color: [u8; 4], thickness: i32) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        draw_thick_line(image, points[0], points[0], color, thickness);
+        return;
+    }
+    for segment in points.windows(2) {
+        draw_thick_line(image, segment[0], segment[1], color, thickness);
+    }
+}
+
+fn draw_highlighter(image: &mut RgbaImage, points: &[(f32, f32)], color: [u8; 4], width: i32) {
+    if points.is_empty() || image.width() == 0 || image.height() == 0 {
+        return;
+    }
+    let radius = (width.max(2)) / 2;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(px, py) in points {
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    let pad = radius as f32 + 1.0;
+    let bx0 = (min_x - pad).floor().max(0.0) as i32;
+    let by0 = (min_y - pad).floor().max(0.0) as i32;
+    let bx1 = ((max_x + pad).ceil() as i32).min(image.width() as i32 - 1);
+    let by1 = ((max_y + pad).ceil() as i32).min(image.height() as i32 - 1);
+    if bx1 < bx0 || by1 < by0 {
+        return;
+    }
+    let mask_w = (bx1 - bx0 + 1) as usize;
+    let mask_h = (by1 - by0 + 1) as usize;
+    // Use a per-stroke mask so overlapping segments blend once without double-darkening.
+    let mut mask = vec![false; mask_w * mask_h];
+    let r_sq = (radius * radius) as i64;
+    let stamp = |mask: &mut [bool], cx: i32, cy: i32| {
+        for oy in -radius..=radius {
+            for ox in -radius..=radius {
+                if (ox * ox + oy * oy) as i64 > r_sq {
+                    continue;
+                }
+                let px = cx + ox;
+                let py = cy + oy;
+                if px >= bx0 && py >= by0 && px <= bx1 && py <= by1 {
+                    let idx = (py - by0) as usize * mask_w + (px - bx0) as usize;
+                    mask[idx] = true;
+                }
+            }
+        }
+    };
+    if points.len() == 1 {
+        stamp(
+            &mut mask,
+            points[0].0.round() as i32,
+            points[0].1.round() as i32,
+        );
+    } else {
+        for segment in points.windows(2) {
+            let (mut x0, mut y0) = (segment[0].0.round() as i32, segment[0].1.round() as i32);
+            let (x1, y1) = (segment[1].0.round() as i32, segment[1].1.round() as i32);
+            let dx = (x1 - x0).abs();
+            let sx = if x0 < x1 { 1 } else { -1 };
+            let dy = -(y1 - y0).abs();
+            let sy = if y0 < y1 { 1 } else { -1 };
+            let mut err = dx + dy;
+            loop {
+                stamp(&mut mask, x0, y0);
+                if x0 == x1 && y0 == y1 {
+                    break;
+                }
+                let doubled = 2 * err;
+                if doubled >= dy {
+                    err += dy;
+                    x0 += sx;
+                }
+                if doubled <= dx {
+                    err += dx;
+                    y0 += sy;
+                }
+            }
+        }
+    }
+    for my in 0..mask_h {
+        for mx in 0..mask_w {
+            if mask[my * mask_w + mx] {
+                blend_pixel(
+                    image,
+                    (bx0 + mx as i32) as u32,
+                    (by0 + my as i32) as u32,
+                    color,
+                    HIGHLIGHTER_ALPHA,
+                );
+            }
+        }
+    }
+}
+
+fn draw_step(image: &mut RgbaImage, at: (f32, f32), number: u32, color: [u8; 4], radius: f32) {
+    let cx = at.0.round() as i32;
+    let cy = at.1.round() as i32;
+    let r = radius.round().max(8.0) as i32;
+    let border_color = contrast_text_color(color);
+    let r_sq = r * r;
+    let inner_sq = (r - 2).max(1) * (r - 2).max(1);
+    let img_w = image.width() as i32;
+    let img_h = image.height() as i32;
+    for oy in -r..=r {
+        for ox in -r..=r {
+            let d_sq = ox * ox + oy * oy;
+            if d_sq <= r_sq {
+                let px = cx + ox;
+                let py = cy + oy;
+                if px >= 0 && py >= 0 && px < img_w && py < img_h {
+                    let pixel = if d_sq > inner_sq { border_color } else { color };
+                    image.put_pixel(px as u32, py as u32, image::Rgba(pixel));
+                }
+            }
+        }
+    }
+    let label = number.to_string();
+    let scale = (radius / 7.0).clamp(1.0, 3.0).round();
+    let text_w = label.chars().count() as f32 * (scale * 6.0) - scale;
+    let text_h = scale * 7.0;
+    let origin = (at.0 - text_w * 0.5, at.1 - text_h * 0.5);
+    draw_text_scaled(image, origin, &label, border_color, scale);
+}
+
+fn draw_arrow(
+    image: &mut RgbaImage,
+    from: (f32, f32),
+    to: (f32, f32),
+    color: [u8; 4],
+    thickness: i32,
+) {
+    draw_thick_line(image, from, to, color, thickness);
     let dx = to.0 - from.0;
     let dy = to.1 - from.1;
     let len = (dx * dx + dy * dy).sqrt();
@@ -900,14 +1556,14 @@ fn draw_arrow(image: &mut RgbaImage, from: (f32, f32), to: (f32, f32), color: [u
     }
     let ux = dx / len;
     let uy = dy / len;
-    let head_len = 14.0_f32.min(len * 0.45);
+    let head_len = (10.0 + thickness as f32 * 2.0).min(len * 0.45);
     let wing = head_len * 0.5;
     let base_x = to.0 - ux * head_len;
     let base_y = to.1 - uy * head_len;
     let left = (base_x - uy * wing, base_y + ux * wing);
     let right = (base_x + uy * wing, base_y - ux * wing);
-    draw_thick_line(image, to, left, color, 3);
-    draw_thick_line(image, to, right, color, 3);
+    draw_thick_line(image, to, left, color, thickness);
+    draw_thick_line(image, to, right, color, thickness);
 }
 
 fn draw_thick_line(
@@ -1100,6 +1756,145 @@ mod tests {
     }
 
     #[test]
+    fn blur_smooths_sharp_edge_without_blacking_out() {
+        let mut image = RgbaImage::from_pixel(20, 20, image::Rgba([0, 0, 0, 255]));
+        for y in 0..20 {
+            for x in 10..20 {
+                image.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        apply_blur(
+            &mut image,
+            CaptureRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            3,
+        );
+        let left_edge = image.get_pixel(9, 10).0[0];
+        let right_edge = image.get_pixel(10, 10).0[0];
+        let far_right = image.get_pixel(19, 10).0[0];
+        assert!(left_edge > 20 && left_edge < 200);
+        assert!(right_edge > 55 && right_edge < 235);
+        assert!(far_right > 200);
+    }
+
+    #[test]
+    fn highlighter_blends_translucently_without_double_darkening() {
+        let mut image = RgbaImage::from_pixel(40, 40, image::Rgba([255, 255, 255, 255]));
+        let yellow = [234, 179, 8, 255];
+        let points = vec![(10.0, 20.0), (20.0, 20.0), (15.0, 20.0), (30.0, 20.0)];
+        draw_highlighter(&mut image, &points, yellow, 12);
+        let center = image.get_pixel(18, 20).0;
+        let single = image.get_pixel(28, 20).0;
+        // Overlapping pass should produce the exact same blended color as a single pass.
+        assert_eq!(center, single);
+        // Should be visibly tinted yellow while staying bright/readable.
+        assert!(center[0] > 200 && center[2] < 240 && center[2] > 100);
+        // Outside stroke stays pure white.
+        assert_eq!(image.get_pixel(0, 0).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn pen_draws_continuous_freehand_stroke() {
+        let mut image = RgbaImage::from_pixel(30, 30, image::Rgba([255, 255, 255, 255]));
+        let red = [239, 68, 68, 255];
+        draw_polyline(
+            &mut image,
+            &[(5.0, 5.0), (15.0, 15.0), (25.0, 15.0)],
+            red,
+            3,
+        );
+        assert_eq!(image.get_pixel(10, 10).0, red);
+        assert_eq!(image.get_pixel(20, 15).0, red);
+        assert_eq!(image.get_pixel(0, 29).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn ellipse_draws_outline_leaving_center_unfilled() {
+        let mut image = RgbaImage::from_pixel(60, 60, image::Rgba([255, 255, 255, 255]));
+        let blue = [59, 130, 246, 255];
+        draw_ellipse(
+            &mut image,
+            CaptureRegion {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 30.0,
+            },
+            blue,
+            3,
+        );
+        // Top, bottom, left, right extrema should be painted.
+        assert_eq!(image.get_pixel(30, 10).0, blue);
+        assert_eq!(image.get_pixel(30, 40).0, blue);
+        assert_eq!(image.get_pixel(10, 25).0, blue);
+        assert_eq!(image.get_pixel(50, 25).0, blue);
+        // Center remains white.
+        assert_eq!(image.get_pixel(30, 25).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn step_counter_increments_and_tracks_undo_redo() {
+        let mut overlay = Overlay::new(RgbaImage::new(100, 100));
+        assert_eq!(overlay.next_step_number(), 1);
+        overlay.push_annotation(StyledAnnotation {
+            annotation: Annotation::Step {
+                at: (20.0, 20.0),
+                number: overlay.next_step_number(),
+            },
+            color: COLOR_PRESETS[0],
+            thickness: DEFAULT_THICKNESS,
+        });
+        assert_eq!(overlay.next_step_number(), 2);
+        overlay.push_annotation(StyledAnnotation {
+            annotation: Annotation::Step {
+                at: (50.0, 50.0),
+                number: overlay.next_step_number(),
+            },
+            color: COLOR_PRESETS[0],
+            thickness: DEFAULT_THICKNESS,
+        });
+        assert_eq!(overlay.next_step_number(), 3);
+
+        assert!(overlay.undo());
+        assert_eq!(overlay.next_step_number(), 2);
+        assert!(overlay.redo());
+        assert_eq!(overlay.next_step_number(), 3);
+
+        // Adding a new annotation clears the redo stack.
+        assert!(overlay.undo());
+        assert_eq!(overlay.redo_stack.len(), 1);
+        overlay.push_annotation(StyledAnnotation {
+            annotation: Annotation::Censor(CaptureRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 4.0,
+                height: 4.0,
+            }),
+            color: CENSOR_COLOR,
+            thickness: DEFAULT_THICKNESS,
+        });
+        assert!(overlay.redo_stack.is_empty());
+        assert!(!overlay.redo());
+    }
+
+    #[test]
+    fn step_renders_filled_circle_and_contrast_digit() {
+        let mut image = RgbaImage::from_pixel(60, 60, image::Rgba([255, 255, 255, 255]));
+        let blue = [59, 130, 246, 255];
+        draw_step(&mut image, (30.0, 30.0), 1, blue, 14.0);
+        // Circle interior has blue pixels and white contrast border/digit pixels.
+        let has_blue = (18..42).any(|x| (18..42).any(|y| image.get_pixel(x, y).0 == blue));
+        let has_white_inside =
+            (25..35).any(|x| (25..35).any(|y| image.get_pixel(x, y).0 == [255, 255, 255, 255]));
+        assert!(has_blue);
+        assert!(has_white_inside);
+    }
+
+    #[test]
     fn text_annotation_uses_selected_color() {
         let mut image = RgbaImage::from_pixel(32, 24, image::Rgba([255, 255, 255, 255]));
         let green = [34, 197, 94, 255];
@@ -1131,6 +1926,7 @@ mod tests {
                 to: (60.0, 30.0),
             },
             color: blue,
+            thickness: DEFAULT_THICKNESS,
         }];
         let exported = render_export(
             &source,
@@ -1155,7 +1951,7 @@ mod tests {
     #[test]
     fn toolbar_flips_above_selection_when_near_bottom_edge() {
         let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1280.0, 720.0));
-        let toolbar_size = egui::vec2(480.0, 36.0);
+        let toolbar_size = egui::vec2(640.0, 68.0);
         let bottom_sel =
             egui::Rect::from_min_max(egui::pos2(400.0, 500.0), egui::pos2(900.0, 710.0));
         let pos = toolbar_pos(Some(bottom_sel), toolbar_size, viewport);
@@ -1163,53 +1959,51 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_resolution_covers_all_bindings_and_text_guard() {
+    fn shortcut_resolution_covers_undo_redo_and_text_guard() {
+        // Esc & Ctrl+S always work even while typing.
         assert_eq!(
-            resolve_shortcut(true, false, false, false, false, false, true),
+            resolve_shortcut(true, false, false, false, false, false, false, false, true),
             Some(ShortcutAction::Cancel)
         );
         assert_eq!(
-            resolve_shortcut(false, true, false, false, false, false, false),
-            Some(ShortcutAction::Copy)
-        );
-        assert_eq!(
-            resolve_shortcut(false, false, true, true, false, false, false),
-            Some(ShortcutAction::Copy)
-        );
-        assert_eq!(
-            resolve_shortcut(false, false, true, false, true, false, true),
+            resolve_shortcut(false, false, true, false, false, true, false, false, true),
             Some(ShortcutAction::Save)
         );
+        // Copy shortcuts
         assert_eq!(
-            resolve_shortcut(false, false, true, false, false, true, false),
+            resolve_shortcut(false, true, false, false, false, false, false, false, false),
+            Some(ShortcutAction::Copy)
+        );
+        assert_eq!(
+            resolve_shortcut(false, false, true, false, true, false, false, false, false),
+            Some(ShortcutAction::Copy)
+        );
+        // Undo & Redo shortcuts
+        assert_eq!(
+            resolve_shortcut(false, false, true, false, false, false, true, false, false),
             Some(ShortcutAction::Undo)
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, true, false, false, true),
+            resolve_shortcut(false, false, true, false, false, false, false, true, false),
+            Some(ShortcutAction::Redo)
+        );
+        assert_eq!(
+            resolve_shortcut(false, false, true, true, false, false, true, false, false),
+            Some(ShortcutAction::Redo)
+        );
+        // Guarded while typing
+        assert_eq!(
+            resolve_shortcut(false, false, true, false, true, false, false, false, true),
             None
         );
         assert_eq!(
-            resolve_shortcut(false, false, true, false, false, true, true),
+            resolve_shortcut(false, false, true, false, false, false, true, false, true),
             None
         );
-    }
-
-    #[test]
-    fn undo_pops_last_annotation() {
-        let mut overlay = Overlay::new(RgbaImage::new(10, 10));
-        assert!(!overlay.undo());
-        overlay.annotations.push(StyledAnnotation {
-            annotation: Annotation::Censor(CaptureRegion {
-                x: 0.0,
-                y: 0.0,
-                width: 4.0,
-                height: 4.0,
-            }),
-            color: CENSOR_COLOR,
-        });
-        assert_eq!(overlay.annotations.len(), 1);
-        assert!(overlay.undo());
-        assert!(overlay.annotations.is_empty());
+        assert_eq!(
+            resolve_shortcut(false, false, true, false, false, false, false, true, true),
+            None
+        );
     }
 
     #[test]
