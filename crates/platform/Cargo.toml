@@ -13,3 +13,7 @@ xcap = { version = "0.11.0", features = ["wgc"] }
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "screenshot"] }
 pollster = "1.0.3"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+global-hotkey = "0.11.0"
+
