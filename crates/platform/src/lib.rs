@@ -38,7 +38,36 @@ pub use linux::{
     capture_monitors, serve_clipboard_from_stdin, SystemClipboard, SERVE_CLIPBOARD_ARG,
 };
 #[cfg(target_os = "windows")]
-pub use windows::{capture_monitors, SystemClipboard};
+pub use windows::{
+    capture_monitors, cursor_position_px, set_window_virtual_bounds, virtual_screen_bounds_px,
+    window_rect_px, SystemClipboard,
+};
+
+#[cfg(not(target_os = "windows"))]
+pub fn virtual_screen_bounds_px() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn cursor_position_px() -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn window_rect_px(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_window_virtual_bounds(
+    _hwnd: isize,
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+) -> bool {
+    false
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn capture_monitors() -> Result<Vec<MonitorCapture>, String> {

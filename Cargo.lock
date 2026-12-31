@@ -989,7 +989,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 
 [[package]]
 name = "flashshot"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flashshot-core",
  "flashshot-platform",
@@ -999,11 +999,11 @@ dependencies = [
 
 [[package]]
 name = "flashshot-core"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "flashshot-platform"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arboard",
  "ashpd",
@@ -1016,12 +1016,13 @@ dependencies = [
 
 [[package]]
 name = "flashshot-ui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "eframe",
  "flashshot-core",
  "flashshot-platform",
  "image",
+ "raw-window-handle",
  "tray-icon",
 ]
 

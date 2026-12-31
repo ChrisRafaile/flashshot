@@ -176,9 +176,20 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Result {
+    let is_multi_monitor = monitors.len() > 1;
     let overlay_viewport = compute_overlay_viewport(&monitors);
+    let win_virtual_bounds = if is_multi_monitor {
+        flashshot_platform::virtual_screen_bounds_px()
+    } else {
+        None
+    };
+    let cursor_px = if is_multi_monitor {
+        flashshot_platform::cursor_position_px()
+    } else {
+        None
+    };
     // Drop raw monitor capture buffers immediately after stitching to minimize peak RAM.
-    let image = stitch_monitors(monitors);
+    let stitched = stitch_monitors_with_layout(monitors, cursor_px, win_virtual_bounds);
     let mut viewport = egui::ViewportBuilder::default()
         .with_decorations(false)
         .with_always_on_top();
@@ -192,10 +203,17 @@ pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Re
             width,
             height,
         } => {
+            let (pos_x, pos_y, init_w, init_h) = if let Some((vx, vy, vw, vh)) = win_virtual_bounds
+            {
+                let s = stitched.canvas_scale.max(1.0);
+                (vx as f32 / s, vy as f32 / s, vw as f32 / s, vh as f32 / s)
+            } else {
+                (x, y, width, height)
+            };
             viewport = viewport
                 .with_fullscreen(false)
-                .with_position([x, y])
-                .with_inner_size([width, height])
+                .with_position([pos_x, pos_y])
+                .with_inner_size([init_w.max(1.0), init_h.max(1.0)])
                 .with_resizable(false);
         }
     }
@@ -211,7 +229,13 @@ pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Re
     eframe::run_native(
         "flashshot",
         options,
-        Box::new(move |_cc| Ok(Box::new(Overlay::new_with_lang(image, lang)))),
+        Box::new(move |_cc| {
+            Ok(Box::new(Overlay::new_from_layout(
+                stitched,
+                lang,
+                win_virtual_bounds,
+            )))
+        }),
     )
 }
 
@@ -316,16 +340,107 @@ pub fn launch_settings(
     Ok(result)
 }
 
-fn stitch_monitors(mut monitors: Vec<MonitorCapture>) -> RgbaImage {
+struct StitchedDesktop {
+    image: RgbaImage,
+    canvas_scale: f32,
+    monitor_rects_px: Vec<CaptureRegion>,
+    active_monitor_index: usize,
+    is_multi_monitor: bool,
+}
+
+fn find_monitor_at_canvas_point(rects: &[CaptureRegion], cx: f32, cy: f32) -> usize {
+    for (idx, rect) in rects.iter().enumerate() {
+        if cx >= rect.x && cy >= rect.y && cx < rect.x + rect.width && cy < rect.y + rect.height {
+            return idx;
+        }
+    }
+    0
+}
+
+fn compute_canvas_screen_rect(
+    viewport: egui::Rect,
+    image_width: u32,
+    image_height: u32,
+    scale: f32,
+    is_multi_monitor: bool,
+) -> egui::Rect {
+    if !is_multi_monitor || image_width == 0 || image_height == 0 {
+        return viewport;
+    }
+    let s = scale.max(1.0);
+    egui::Rect::from_min_size(
+        viewport.min,
+        egui::vec2(image_width as f32 / s, image_height as f32 / s),
+    )
+}
+
+fn snap_adjacent_edges(rects: &mut [CaptureRegion]) {
+    const SNAP_TOLERANCE_PX: f32 = 2.0;
+    for i in 0..rects.len() {
+        for j in 0..i {
+            let prev = rects[j];
+            let curr = rects[i];
+            let h_overlap = curr.x < prev.x + prev.width && curr.x + curr.width > prev.x;
+            let v_overlap = curr.y < prev.y + prev.height && curr.y + curr.height > prev.y;
+
+            if h_overlap && (curr.y - (prev.y + prev.height)).abs() <= SNAP_TOLERANCE_PX {
+                rects[i].y = prev.y + prev.height;
+            } else if h_overlap && ((curr.y + curr.height) - prev.y).abs() <= SNAP_TOLERANCE_PX {
+                rects[i].y = prev.y - curr.height;
+            }
+            if v_overlap && (curr.x - (prev.x + prev.width)).abs() <= SNAP_TOLERANCE_PX {
+                rects[i].x = prev.x + prev.width;
+            } else if v_overlap && ((curr.x + curr.width) - prev.x).abs() <= SNAP_TOLERANCE_PX {
+                rects[i].x = prev.x - curr.width;
+            }
+        }
+    }
+
+    let min_x = rects.iter().map(|r| r.x).fold(f32::INFINITY, f32::min);
+    let min_y = rects.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+    if min_x.is_finite() && min_y.is_finite() {
+        for r in rects.iter_mut() {
+            r.x -= min_x;
+            r.y -= min_y;
+        }
+    }
+}
+
+fn stitch_monitors_with_layout(
+    mut monitors: Vec<MonitorCapture>,
+    cursor_px: Option<(i32, i32)>,
+    virtual_bounds_px: Option<(i32, i32, i32, i32)>,
+) -> StitchedDesktop {
     if monitors.is_empty() {
-        return RgbaImage::new(1, 1);
+        return StitchedDesktop {
+            image: RgbaImage::new(1, 1),
+            canvas_scale: 1.0,
+            monitor_rects_px: Vec::new(),
+            active_monitor_index: 0,
+            is_multi_monitor: false,
+        };
     }
     if monitors.len() == 1 {
-        return monitors.swap_remove(0).image;
+        let single = monitors.swap_remove(0);
+        let scale = single.info.normalized_scale_factor();
+        let rect = CaptureRegion {
+            x: 0.0,
+            y: 0.0,
+            width: single.image.width() as f32,
+            height: single.image.height() as f32,
+        };
+        return StitchedDesktop {
+            image: single.image,
+            canvas_scale: scale,
+            monitor_rects_px: vec![rect],
+            active_monitor_index: 0,
+            is_multi_monitor: false,
+        };
     }
+
     let scale = monitors
         .iter()
-        .map(|monitor| monitor.info.scale_factor)
+        .map(|monitor| monitor.info.normalized_scale_factor())
         .fold(1.0_f32, f32::max);
     let left = monitors
         .iter()
@@ -335,24 +450,36 @@ fn stitch_monitors(mut monitors: Vec<MonitorCapture>) -> RgbaImage {
         .iter()
         .map(|m| m.info.y as f32)
         .fold(f32::INFINITY, f32::min);
-    let right = monitors
+
+    let mut rects: Vec<CaptureRegion> = monitors
         .iter()
-        .map(|m| m.info.x as f32 + m.info.pixel_width as f32 / m.info.scale_factor.max(1.0))
-        .fold(f32::NEG_INFINITY, f32::max);
-    let bottom = monitors
+        .map(|monitor| {
+            let factor = scale / monitor.info.normalized_scale_factor();
+            CaptureRegion {
+                x: ((monitor.info.x as f32 - left) * scale).round(),
+                y: ((monitor.info.y as f32 - top) * scale).round(),
+                width: (monitor.image.width() as f32 * factor).round().max(1.0),
+                height: (monitor.image.height() as f32 * factor).round().max(1.0),
+            }
+        })
+        .collect();
+    snap_adjacent_edges(&mut rects);
+
+    let canvas_w = rects
         .iter()
-        .map(|m| m.info.y as f32 + m.info.pixel_height as f32 / m.info.scale_factor.max(1.0))
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut canvas = RgbaImage::new(
-        ((right - left) * scale).ceil().max(1.0) as u32,
-        ((bottom - top) * scale).ceil().max(1.0) as u32,
-    );
-    for monitor in monitors {
-        let factor = scale / monitor.info.scale_factor.max(1.0);
-        let x = ((monitor.info.x as f32 - left) * scale).round() as i64;
-        let y = ((monitor.info.y as f32 - top) * scale).round() as i64;
-        let width = (monitor.image.width() as f32 * factor).round().max(1.0) as u32;
-        let height = (monitor.image.height() as f32 * factor).round().max(1.0) as u32;
+        .map(|r| (r.x + r.width).ceil())
+        .fold(1.0_f32, f32::max) as u32;
+    let canvas_h = rects
+        .iter()
+        .map(|r| (r.y + r.height).ceil())
+        .fold(1.0_f32, f32::max) as u32;
+
+    let mut canvas = RgbaImage::new(canvas_w, canvas_h);
+    for (monitor, dest) in monitors.into_iter().zip(&rects) {
+        let width = dest.width as u32;
+        let height = dest.height as u32;
+        let x = dest.x.round() as i64;
+        let y = dest.y.round() as i64;
         if (width, height) == monitor.image.dimensions() {
             imageops::overlay(&mut canvas, &monitor.image, x, y);
         } else {
@@ -365,7 +492,31 @@ fn stitch_monitors(mut monitors: Vec<MonitorCapture>) -> RgbaImage {
             imageops::overlay(&mut canvas, &resized, x, y);
         }
     }
-    canvas
+
+    let active_monitor_index = match cursor_px {
+        Some((cx, cy)) => {
+            let (origin_x, origin_y) = virtual_bounds_px
+                .map(|(vx, vy, _, _)| (vx, vy))
+                .unwrap_or((0, 0));
+            let rel_x = (cx - origin_x) as f32;
+            let rel_y = (cy - origin_y) as f32;
+            find_monitor_at_canvas_point(&rects, rel_x, rel_y)
+        }
+        None => 0,
+    };
+
+    StitchedDesktop {
+        image: canvas,
+        canvas_scale: scale,
+        monitor_rects_px: rects,
+        active_monitor_index,
+        is_multi_monitor: true,
+    }
+}
+
+#[cfg(test)]
+fn stitch_monitors(monitors: Vec<MonitorCapture>) -> RgbaImage {
+    stitch_monitors_with_layout(monitors, None, None).image
 }
 
 fn selection_pixel_rect(
@@ -811,6 +962,13 @@ fn apply_annotations_to_image(
 struct Overlay {
     image: RgbaImage,
     texture: Option<egui::TextureHandle>,
+    canvas_scale: f32,
+    monitor_rects_px: Vec<CaptureRegion>,
+    active_monitor_index: usize,
+    is_multi_monitor: bool,
+    virtual_bounds_px: Option<(i32, i32, i32, i32)>,
+    #[cfg(target_os = "windows")]
+    virtual_apply_attempts: u8,
     lang: Lang,
     tool: Tool,
     active_color: [u8; 4],
@@ -839,10 +997,33 @@ impl Overlay {
         Self::new_with_lang(image, Lang::En)
     }
 
+    #[cfg(test)]
     fn new_with_lang(image: RgbaImage, lang: Lang) -> Self {
-        Self {
+        let stitched = StitchedDesktop {
             image,
+            canvas_scale: 1.0,
+            monitor_rects_px: Vec::new(),
+            active_monitor_index: 0,
+            is_multi_monitor: false,
+        };
+        Self::new_from_layout(stitched, lang, None)
+    }
+
+    fn new_from_layout(
+        stitched: StitchedDesktop,
+        lang: Lang,
+        virtual_bounds_px: Option<(i32, i32, i32, i32)>,
+    ) -> Self {
+        Self {
+            image: stitched.image,
             texture: None,
+            canvas_scale: stitched.canvas_scale,
+            monitor_rects_px: stitched.monitor_rects_px,
+            active_monitor_index: stitched.active_monitor_index,
+            is_multi_monitor: stitched.is_multi_monitor,
+            virtual_bounds_px,
+            #[cfg(target_os = "windows")]
+            virtual_apply_attempts: 0,
             lang,
             tool: Tool::Select,
             active_color: COLOR_PRESETS[0],
@@ -913,6 +1094,10 @@ impl Overlay {
         self.drag_mode = None;
         self.drag_current = None;
         self.hover_pixel = None;
+        self.monitor_rects_px.clear();
+        self.monitor_rects_px.shrink_to_fit();
+        self.virtual_bounds_px = None;
+        self.is_multi_monitor = false;
         self.finished = true;
     }
 
@@ -933,6 +1118,10 @@ impl Overlay {
         self.image = cropped;
         self.texture = None;
         self.selection = None;
+        self.monitor_rects_px.clear();
+        self.monitor_rects_px.shrink_to_fit();
+        self.virtual_bounds_px = None;
+        self.is_multi_monitor = false;
         self.annotations.clear();
         self.annotations.shrink_to_fit();
         self.redo_stack.clear();
@@ -1267,10 +1456,11 @@ impl Overlay {
         &mut self,
         ctx: &egui::Context,
         viewport: egui::Rect,
+        anchor_viewport: egui::Rect,
         sel_screen_rect: Option<egui::Rect>,
     ) {
         let s = strings(self.lang);
-        let default_pos = vertical_toolbar_pos(sel_screen_rect, self.toolbar_size, viewport);
+        let default_pos = vertical_toolbar_pos(sel_screen_rect, self.toolbar_size, anchor_viewport);
         let base_pos = self.toolbar_custom_pos.unwrap_or(default_pos);
         let clamped_pos = clamp_toolbar_pos(base_pos, self.toolbar_size, viewport);
         if self.toolbar_custom_pos.is_some() {
@@ -2134,7 +2324,7 @@ impl eframe::App for Overlay {
         [0.0, 0.0, 0.0, 1.0]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.finished {
             return;
@@ -2144,7 +2334,36 @@ impl eframe::App for Overlay {
             return;
         }
 
+        #[cfg(target_os = "windows")]
+        if !self.pinned && self.virtual_apply_attempts < 8 {
+            if let Some((vx, vy, vw, vh)) = self.virtual_bounds_px {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = frame.window_handle() {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        let hwnd = win32.hwnd.get();
+                        let current = flashshot_platform::window_rect_px(hwnd);
+                        if current != Some((vx, vy, vw, vh)) {
+                            flashshot_platform::set_window_virtual_bounds(hwnd, vx, vy, vw, vh);
+                            self.virtual_apply_attempts += 1;
+                            ctx.request_repaint();
+                        } else {
+                            self.virtual_apply_attempts = 8;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
+
         let rect = ui.max_rect();
+        let canvas_rect = compute_canvas_screen_rect(
+            rect,
+            self.image.width(),
+            self.image.height(),
+            self.canvas_scale,
+            self.is_multi_monitor && !self.pinned,
+        );
         let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
 
@@ -2159,7 +2378,7 @@ impl eframe::App for Overlay {
         if let Some(texture) = &self.texture {
             painter.image(
                 texture.id(),
-                rect,
+                canvas_rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
@@ -2195,15 +2414,15 @@ impl eframe::App for Overlay {
             if self.image.width() == 0 || self.image.height() == 0 {
                 return None;
             }
-            let pt = self.image_point(pos, rect);
+            let pt = self.image_point(pos, canvas_rect);
             Some((
                 (pt.0.floor() as u32).min(self.image.width().saturating_sub(1)),
                 (pt.1.floor() as u32).min(self.image.height().saturating_sub(1)),
             ))
         });
 
-        let handle_tol = self.image_tolerance(rect, HANDLE_HIT_RADIUS_PX);
-        let ann_tol = self.image_tolerance(rect, ANNOTATION_HIT_TOLERANCE_PX);
+        let handle_tol = self.image_tolerance(canvas_rect, HANDLE_HIT_RADIUS_PX);
+        let ann_tol = self.image_tolerance(canvas_rect, ANNOTATION_HIT_TOLERANCE_PX);
 
         if response.hovered() || response.dragged() {
             let cursor = if let Some(DragMode::ResizeSelection { handle }) = self.drag_mode {
@@ -2212,7 +2431,7 @@ impl eframe::App for Overlay {
                 egui::CursorIcon::Grabbing
             } else if self.tool == Tool::Select {
                 if let Some(pos) = pointer_pos {
-                    let pt = self.image_point(pos, rect);
+                    let pt = self.image_point(pos, canvas_rect);
                     if let Some(handle) = self
                         .selection
                         .and_then(|sel| hit_test_resize_handle(pt, sel, handle_tol))
@@ -2234,7 +2453,7 @@ impl eframe::App for Overlay {
 
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let pt = self.image_point(pos, rect);
+                let pt = self.image_point(pos, canvas_rect);
                 match self.tool {
                     Tool::Step => {
                         let number = self.next_step_number();
@@ -2261,7 +2480,7 @@ impl eframe::App for Overlay {
 
         if response.drag_started() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let pt = self.image_point(pos, rect);
+                let pt = self.image_point(pos, canvas_rect);
                 self.drag_current = Some(pt);
                 if self.tool == Tool::Select {
                     if let Some(handle) = self
@@ -2287,7 +2506,7 @@ impl eframe::App for Overlay {
         }
         if response.dragged() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let pt = self.image_point(pos, rect);
+                let pt = self.image_point(pos, canvas_rect);
                 self.drag_current = Some(pt);
                 match &mut self.drag_mode {
                     Some(DragMode::ResizeSelection { handle }) => {
@@ -2332,7 +2551,7 @@ impl eframe::App for Overlay {
             let mode = self.drag_mode.take();
             let end_opt = response
                 .interact_pointer_pos()
-                .map(|p| self.image_point(p, rect));
+                .map(|p| self.image_point(p, canvas_rect));
             self.drag_current = None;
             if let (Some(mode), Some(end)) = (mode, end_opt) {
                 match mode {
@@ -2442,7 +2661,7 @@ impl eframe::App for Overlay {
         }
 
         let active_selection = self.active_selection_preview();
-        let sel_screen_rect = active_selection.map(|sel| self.region_to_screen(sel, rect));
+        let sel_screen_rect = active_selection.map(|sel| self.region_to_screen(sel, canvas_rect));
 
         if let Some(sel_rect) = sel_screen_rect {
             paint_dimmed_surround(&painter, rect, sel_rect);
@@ -2453,17 +2672,17 @@ impl eframe::App for Overlay {
                 egui::StrokeKind::Inside,
             );
             if let Some(sel) = active_selection {
-                paint_resize_handles(&painter, self, sel, rect);
+                paint_resize_handles(&painter, self, sel, canvas_rect);
             }
         } else {
             painter.rect_filled(rect, 0.0, DIM_OVERLAY_COLOR);
         }
 
         for styled in &self.annotations {
-            paint_annotation(&painter, rect, &self.image, styled);
+            paint_annotation(&painter, canvas_rect, &self.image, styled);
         }
         if let Some(preview) = self.active_annotation_preview() {
-            paint_annotation(&painter, rect, &self.image, &preview);
+            paint_annotation(&painter, canvas_rect, &self.image, &preview);
         }
 
         if let (Some(selection), Some(sel_rect)) = (active_selection, sel_screen_rect) {
@@ -2490,7 +2709,14 @@ impl eframe::App for Overlay {
             }
         }
 
-        self.render_toolbar(&ctx, rect, sel_screen_rect);
+        let active_monitor_rect = self
+            .monitor_rects_px
+            .get(self.active_monitor_index)
+            .map(|m| self.region_to_screen(*m, canvas_rect).intersect(rect))
+            .filter(|r| r.is_positive())
+            .unwrap_or(rect);
+
+        self.render_toolbar(&ctx, rect, active_monitor_rect, sel_screen_rect);
     }
 }
 
@@ -3793,5 +4019,53 @@ mod tests {
         assert_eq!(nearest_thickness_preset(1.5), 0);
         assert_eq!(nearest_thickness_preset(5.0), 1);
         assert_eq!(nearest_thickness_preset(12.0), 2);
+    }
+
+    #[test]
+    fn snaps_zephyrus_duo_edges_and_detects_cursor_monitor() {
+        let mut rects = [
+            CaptureRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1600.0,
+            },
+            CaptureRegion {
+                x: 0.0,
+                y: 1601.0, // rounded from logical y=1067 * 1.5
+                width: 3840.0,
+                height: 1100.0,
+            },
+        ];
+        snap_adjacent_edges(&mut rects);
+        assert_eq!(rects[0].y, 0.0);
+        assert_eq!(rects[1].y, 1600.0);
+        let canvas_w = rects
+            .iter()
+            .map(|r| (r.x + r.width) as u32)
+            .max()
+            .unwrap_or(0);
+        let canvas_h = rects
+            .iter()
+            .map(|r| (r.y + r.height) as u32)
+            .max()
+            .unwrap_or(0);
+        assert_eq!((canvas_w, canvas_h), (3840, 2700));
+
+        assert_eq!(find_monitor_at_canvas_point(&rects, 500.0, 500.0), 0);
+        assert_eq!(find_monitor_at_canvas_point(&rects, 3000.0, 2000.0), 1);
+        assert_eq!(find_monitor_at_canvas_point(&rects, 100.0, 1600.0), 1);
+    }
+
+    #[test]
+    fn canvas_rect_preserves_1_to_1_scale_even_when_window_is_smaller() {
+        let primary_only_window =
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1706.7, 1066.7));
+        let canvas_rect = compute_canvas_screen_rect(primary_only_window, 3840, 2700, 1.5, true);
+        assert!((canvas_rect.width() - 2560.0).abs() < 0.01);
+        assert!((canvas_rect.height() - 1800.0).abs() < 0.01);
+
+        let single_rect = compute_canvas_screen_rect(primary_only_window, 2560, 1600, 1.5, false);
+        assert_eq!(single_rect, primary_only_window);
     }
 }

@@ -957,4 +957,35 @@ mod tests {
         assert!(encode_png_rgba(0, 1, &rgba).is_err());
         assert!(encode_png_rgba(2, 2, &rgba).is_err());
     }
+
+    #[test]
+    fn computes_virtual_bounds_for_asymmetric_stacked_monitors() {
+        let monitors = [
+            MonitorInfo {
+                id: "primary".into(),
+                x: 0,
+                y: 0,
+                pixel_width: 2560,
+                pixel_height: 1600,
+                scale_factor: 1.5,
+            },
+            MonitorInfo {
+                id: "screenpad".into(),
+                x: 0,
+                y: 1067,
+                pixel_width: 3840,
+                pixel_height: 1100,
+                scale_factor: 1.5,
+            },
+        ];
+        let bounds = VirtualBounds::from_monitors(&monitors).expect("bounds");
+        assert_eq!(bounds.min_x, 0.0);
+        assert_eq!(bounds.min_y, 0.0);
+        assert!((bounds.logical_width() - 2560.0).abs() < 0.5);
+        assert!((bounds.logical_height() - 1800.33).abs() < 0.5);
+        assert_eq!(bounds.max_scale, 1.5);
+        let (cw, ch) = bounds.canvas_size();
+        assert_eq!(cw, 3840);
+        assert!((ch as i32 - 2700).abs() <= 1);
+    }
 }
