@@ -19,7 +19,7 @@ flashshot --help                   # Show help and shortcuts
 flashshot --version                # Show version
 ```
 
-Drag to select a region and adjust any of the 8 corner/edge handles before exporting. Under the **Select** tool, drag existing annotations to reposition them. Use the floating toolbar for Select, Arrow, Rectangle, Ellipse, Pen, Highlighter, Text, Step counter, Pixelate, Blur, Censor, thickness/intensity slider, color swatches/picker, Undo/Redo, Pin, Copy, Copy Path, Save, Language (`ES`/`EN`), and Cancel.
+Drag to select a region and adjust any of the 8 corner/edge handles before exporting. Under the **Select** tool, drag existing annotations to reposition them. The draggable vertical glassmorphism toolbar provides vector icons for Select, Pen, Arrow, Rectangle, Ellipse, Highlighter, Text, Blur, Pixelate, Censor, Step counter, Color loupe, 3 stroke-size presets (`S / M / L`), multicolor color ring + RGBA picker, Undo/Redo, Pin, Copy, Save, Copy Path, Language (`ES`/`EN`), and Cancel.
 
 ### Keyboard shortcuts
 
@@ -41,7 +41,7 @@ Configuration is stored in `config.toml`:
 - Linux: `$XDG_CONFIG_HOME/flashshot/config.toml` (or `~/.config/flashshot/config.toml`)
 - Windows: `%APPDATA%\flashshot\config.toml`
 
-Example:
+Example (`PrintScreen`, `Delete`/`Del`, `Insert`/`Ins`, `F1`–`F12`, letters, digits, and modifiers `Ctrl`/`Shift`/`Alt`/`Super`):
 
 ```toml
 hotkey = "PrintScreen"
@@ -65,7 +65,7 @@ Place `flashshot-linux-x86_64` in `~/.local/bin/flashshot` and make it executabl
 
 ### Windows 11
 
-Download `flashshot-windows-x86_64.exe` (embeds a custom icon and a `PerMonitorV2` DPI awareness manifest for mixed-DPI multi-monitor setups). Run `flashshot-windows-x86_64.exe tray` to keep it in the notification area with native global hotkey registration, and run `flashshot-windows-x86_64.exe --enable-autostart` to register it under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+Download `flashshot-windows-x86_64.exe` (embeds a custom icon and a `PerMonitorV2` DPI awareness manifest for mixed-DPI multi-monitor setups). Multi-monitor captures open a borderless virtual overlay sized to the combined bounding box across displays. By default, Windows prefers `DX12` with `GL` fallback and `LowPower` adapter selection to stay stable on hybrid laptops; override with `WGPU_BACKEND` (e.g. `dx12`, `gl`, `vulkan`) if needed. Run `flashshot-windows-x86_64.exe tray` to keep it in the notification area with native global hotkey registration and Win32 message pumping, and run `flashshot-windows-x86_64.exe --enable-autostart` to register it under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
 ## Automation and scripting
 

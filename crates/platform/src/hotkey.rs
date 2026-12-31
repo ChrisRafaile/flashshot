@@ -37,7 +37,11 @@ fn is_wayland_session(wayland_display: Option<&OsStr>) -> bool {
 fn parse_key_code(token: &str) -> Result<(Code, String), String> {
     let lower = token.to_ascii_lowercase();
     match lower.as_str() {
-        "printscreen" | "print" | "prtsc" => return Ok((Code::PrintScreen, "PrintScreen".into())),
+        "printscreen" | "print" | "prtsc" | "prtscn" => {
+            return Ok((Code::PrintScreen, "PrintScreen".into()))
+        }
+        "delete" | "del" | "supr" => return Ok((Code::Delete, "Delete".into())),
+        "insert" | "ins" => return Ok((Code::Insert, "Insert".into())),
         "f1" => return Ok((Code::F1, "F1".into())),
         "f2" => return Ok((Code::F2, "F2".into())),
         "f3" => return Ok((Code::F3, "F3".into())),
@@ -271,6 +275,47 @@ mod tests {
         let (digit, label) = parse_hotkey_parts("Alt+5").expect("valid Alt+5");
         assert_eq!(digit, HotKey::new(Some(Modifiers::ALT), Code::Digit5));
         assert_eq!(label, "Alt+5");
+    }
+
+    #[test]
+    fn parses_delete_insert_and_function_keys() {
+        for alias in ["Delete", "del", "Supr", "DELETE"] {
+            let (hk, label) = parse_hotkey_parts(alias).expect("valid delete alias");
+            assert_eq!(hk, HotKey::new(None, Code::Delete));
+            assert_eq!(label, "Delete");
+        }
+        let (ctrl_del, label) = parse_hotkey_parts("Ctrl+Shift+Del").expect("valid ctrl+shift+del");
+        assert_eq!(
+            ctrl_del,
+            HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Delete)
+        );
+        assert_eq!(label, "Ctrl+Shift+Delete");
+
+        for alias in ["Insert", "ins", "INSERT"] {
+            let (hk, label) = parse_hotkey_parts(alias).expect("valid insert alias");
+            assert_eq!(hk, HotKey::new(None, Code::Insert));
+            assert_eq!(label, "Insert");
+        }
+
+        let expected_f = [
+            ("F1", Code::F1),
+            ("F2", Code::F2),
+            ("F3", Code::F3),
+            ("F4", Code::F4),
+            ("F5", Code::F5),
+            ("F6", Code::F6),
+            ("F7", Code::F7),
+            ("F8", Code::F8),
+            ("F9", Code::F9),
+            ("F10", Code::F10),
+            ("F11", Code::F11),
+            ("F12", Code::F12),
+        ];
+        for (name, code) in expected_f {
+            let (hk, label) = parse_hotkey_parts(&name.to_ascii_lowercase()).expect("valid f-key");
+            assert_eq!(hk, HotKey::new(None, code));
+            assert_eq!(label, name);
+        }
     }
 
     #[test]

@@ -107,6 +107,75 @@ mod platform {
             quit_id,
         })
     }
+
+    #[cfg(target_os = "windows")]
+    pub fn pump_events() -> bool {
+        use core::ffi::c_void;
+
+        const PM_REMOVE: u32 = 0x0001;
+        const WM_QUIT: u32 = 0x0012;
+        const MAX_MESSAGES_PER_TICK: usize = 256;
+
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        #[repr(C)]
+        struct Msg {
+            hwnd: *mut c_void,
+            message: u32,
+            w_param: usize,
+            l_param: isize,
+            time: u32,
+            pt: Point,
+        }
+
+        #[link(name = "user32")]
+        extern "system" {
+            fn PeekMessageW(
+                msg: *mut Msg,
+                hwnd: *mut c_void,
+                msg_filter_min: u32,
+                msg_filter_max: u32,
+                remove_msg: u32,
+            ) -> i32;
+            fn TranslateMessage(msg: *const Msg) -> i32;
+            fn DispatchMessageW(msg: *const Msg) -> isize;
+        }
+
+        let mut msg = Msg {
+            hwnd: core::ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt: Point { x: 0, y: 0 },
+        };
+
+        for _ in 0..MAX_MESSAGES_PER_TICK {
+            // Safety: `msg` is a valid, properly aligned Win32 `MSG` struct and
+            // pumping queued messages for the calling thread is safe here.
+            let has_msg = unsafe { PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) };
+            if has_msg == 0 {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn pump_events() -> bool {
+        true
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -125,9 +194,13 @@ mod platform {
     pub fn create_tray(_lang: Lang) -> Result<SystemTray, String> {
         Err("system tray is currently supported on Linux and Windows".into())
     }
+
+    pub fn pump_events() -> bool {
+        true
+    }
 }
 
-pub use platform::{create_tray, SystemTray};
+pub use platform::{create_tray, pump_events, SystemTray};
 
 #[cfg(test)]
 mod tests {

@@ -25,6 +25,8 @@ impl Default for AppConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyKey {
     PrintScreen,
+    Delete,
+    Insert,
     Char(char),
     Digit(u8),
     F(u8),
@@ -57,6 +59,8 @@ impl fmt::Display for HotkeySpec {
         }
         match self.key {
             HotkeyKey::PrintScreen => parts.push("PrintScreen".into()),
+            HotkeyKey::Delete => parts.push("Delete".into()),
+            HotkeyKey::Insert => parts.push("Insert".into()),
             HotkeyKey::Char(c) => parts.push(c.to_ascii_uppercase().to_string()),
             HotkeyKey::Digit(d) => parts.push(d.to_string()),
             HotkeyKey::F(n) => parts.push(format!("F{n}")),
@@ -92,6 +96,16 @@ pub fn parse_hotkey(input: &str) -> Result<HotkeySpec, String> {
             "super" | "meta" | "win" | "cmd" => super_key = true,
             "printscreen" | "print" | "prtsc" | "prtscn" => {
                 if key.replace(HotkeyKey::PrintScreen).is_some() {
+                    return Err(format!("invalid hotkey '{input}': multiple keys"));
+                }
+            }
+            "delete" | "del" | "supr" => {
+                if key.replace(HotkeyKey::Delete).is_some() {
+                    return Err(format!("invalid hotkey '{input}': multiple keys"));
+                }
+            }
+            "insert" | "ins" => {
+                if key.replace(HotkeyKey::Insert).is_some() {
                     return Err(format!("invalid hotkey '{input}': multiple keys"));
                 }
             }
@@ -308,10 +322,27 @@ mod tests {
             ("PrintScreen", "PrintScreen"),
             ("print", "PrintScreen"),
             ("PrtSc", "PrintScreen"),
+            ("Delete", "Delete"),
+            ("del", "Delete"),
+            ("Supr", "Delete"),
+            ("Ctrl+Shift+Del", "Ctrl+Shift+Delete"),
+            ("Insert", "Insert"),
+            ("ins", "Insert"),
+            ("Alt+Ins", "Alt+Insert"),
             ("ctrl+shift+s", "Ctrl+Shift+S"),
             ("ALT + shift + p", "Shift+Alt+P"),
             ("Super+Shift+S", "Shift+Super+S"),
             ("f1", "F1"),
+            ("f2", "F2"),
+            ("f3", "F3"),
+            ("f4", "F4"),
+            ("f5", "F5"),
+            ("f6", "F6"),
+            ("f7", "F7"),
+            ("f8", "F8"),
+            ("f9", "F9"),
+            ("f10", "F10"),
+            ("f11", "F11"),
             ("F12", "F12"),
             ("ctrl+9", "Ctrl+9"),
         ];

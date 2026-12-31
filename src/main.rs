@@ -9,7 +9,7 @@ use flashshot_core::{
 use flashshot_platform::autostart::{disable_autostart, enable_autostart};
 use flashshot_platform::hotkey::{register_global_hotkey, try_recv_hotkey_press, HotkeyStatus};
 use flashshot_platform::{ClipboardBackend, MonitorCapture, SystemClipboard};
-use flashshot_ui::tray::{create_tray, TrayAction};
+use flashshot_ui::tray::{create_tray, pump_events, TrayAction};
 use flashshot_ui::{strings, Lang};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -734,7 +734,16 @@ fn run_tray_mode(lang: Lang, hotkey_override: Option<String>) {
     };
 
     let lang_code = lang.code();
+    let poll_interval = if cfg!(target_os = "windows") {
+        Duration::from_millis(15)
+    } else {
+        Duration::from_millis(50)
+    };
     loop {
+        if !pump_events() {
+            return;
+        }
+
         while let Some(action) = tray.try_recv_action() {
             match action {
                 TrayAction::NewCapture => spawn_self(&["--overlay-once", "--lang", lang_code]),
@@ -759,7 +768,7 @@ fn run_tray_mode(lang: Lang, hotkey_override: Option<String>) {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(poll_interval);
     }
 }
 

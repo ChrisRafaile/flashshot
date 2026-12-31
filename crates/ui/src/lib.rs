@@ -33,7 +33,91 @@ const LOUPE_ZOOM: f32 = 4.0;
 const DEFAULT_THICKNESS: f32 = 3.0;
 const MIN_THICKNESS: f32 = 1.0;
 const MAX_THICKNESS: f32 = 24.0;
+const THICKNESS_PRESETS: [f32; 3] = [2.0, 5.0, 10.0];
 const FREEHAND_MIN_DIST_SQ: f32 = 2.25;
+const ACCENT_CYAN: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
+const ACCENT_CYAN_SOFT: egui::Color32 = egui::Color32::from_rgba_premultiplied(9, 31, 41, 42);
+const GLASS_BG: egui::Color32 = egui::Color32::from_rgba_premultiplied(20, 20, 24, 215);
+const GLASS_BORDER: egui::Color32 = egui::Color32::from_rgba_premultiplied(40, 40, 40, 40);
+const GLASS_DIVIDER: egui::Color32 = egui::Color32::from_rgba_premultiplied(28, 28, 28, 28);
+const ICON_IDLE: egui::Color32 = egui::Color32::from_rgba_premultiplied(210, 210, 216, 235);
+const ICON_MUTED: egui::Color32 = egui::Color32::from_rgba_premultiplied(76, 76, 82, 150);
+const CAPSULE_BTN_SIZE: f32 = 28.0;
+const ICON_STROKE: f32 = 1.6;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OverlayViewport {
+    Fullscreen,
+    Virtual {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+}
+
+fn compute_overlay_viewport(monitors: &[MonitorCapture]) -> OverlayViewport {
+    if monitors.len() <= 1 {
+        return OverlayViewport::Fullscreen;
+    }
+    let infos: Vec<flashshot_core::MonitorInfo> = monitors.iter().map(|m| m.info.clone()).collect();
+    let Some(bounds) = flashshot_core::VirtualBounds::from_monitors(&infos) else {
+        return OverlayViewport::Fullscreen;
+    };
+    OverlayViewport::Virtual {
+        x: bounds.min_x,
+        y: bounds.min_y,
+        width: (bounds.max_x - bounds.min_x).max(1.0),
+        height: (bounds.max_y - bounds.min_y).max(1.0),
+    }
+}
+
+fn preferred_wgpu_backends(env_override: Option<eframe::wgpu::Backends>) -> eframe::wgpu::Backends {
+    if let Some(backends) = env_override {
+        return backends;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Prefer DX12 with GL fallback on Windows to avoid staging-buffer panics
+        // on low-VRAM integrated GPUs running on battery.
+        eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::GL
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        eframe::wgpu::Backends::PRIMARY | eframe::wgpu::Backends::GL
+    }
+}
+
+fn build_wgpu_options() -> eframe::WgpuConfiguration {
+    use eframe::wgpu;
+
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = preferred_wgpu_backends(wgpu::Backends::from_env());
+    setup.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    setup.device_descriptor = std::sync::Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        let max_dim = adapter.limits().max_texture_dimension_2d.min(8192);
+        wgpu::DeviceDescriptor {
+            label: Some("flashshot wgpu device"),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: max_dim,
+                ..base_limits
+            },
+            ..Default::default()
+        }
+    });
+
+    eframe::WgpuConfiguration {
+        surface: eframe::SurfaceConfig::LOW_LATENCY,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct StyledAnnotation {
@@ -92,17 +176,35 @@ fn load_window_icon() -> Option<egui::IconData> {
 }
 
 pub fn launch_with_lang(monitors: Vec<MonitorCapture>, lang: Lang) -> eframe::Result {
+    let overlay_viewport = compute_overlay_viewport(&monitors);
     // Drop raw monitor capture buffers immediately after stitching to minimize peak RAM.
     let image = stitch_monitors(monitors);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_fullscreen(true)
         .with_decorations(false)
         .with_always_on_top();
+    match overlay_viewport {
+        OverlayViewport::Fullscreen => {
+            viewport = viewport.with_fullscreen(true);
+        }
+        OverlayViewport::Virtual {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            viewport = viewport
+                .with_fullscreen(false)
+                .with_position([x, y])
+                .with_inner_size([width, height])
+                .with_resizable(false);
+        }
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: build_wgpu_options(),
         viewport,
         ..Default::default()
     };
@@ -134,6 +236,7 @@ pub fn launch_settings(
     }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: build_wgpu_options(),
         viewport,
         ..Default::default()
     };
@@ -512,6 +615,7 @@ fn dimension_badge_pos(
     egui::pos2(x, y)
 }
 
+#[cfg(test)]
 fn toolbar_pos(
     sel_rect: Option<egui::Rect>,
     toolbar_size: egui::Vec2,
@@ -721,6 +825,9 @@ struct Overlay {
     text_input: String,
     clipboard: SystemClipboard,
     toolbar_size: egui::Vec2,
+    toolbar_custom_pos: Option<egui::Pos2>,
+    color_popover_open: bool,
+    show_loupe: bool,
     pinned: bool,
     finished: bool,
     status: Option<String>,
@@ -749,7 +856,10 @@ impl Overlay {
             redo_stack: Vec::new(),
             text_input: strings(lang).default_text.into(),
             clipboard: SystemClipboard,
-            toolbar_size: egui::vec2(640.0, 68.0),
+            toolbar_size: egui::vec2(52.0, 560.0),
+            toolbar_custom_pos: None,
+            color_popover_open: false,
+            show_loupe: true,
             pinned: false,
             finished: false,
             status: None,
@@ -1160,68 +1270,291 @@ impl Overlay {
         sel_screen_rect: Option<egui::Rect>,
     ) {
         let s = strings(self.lang);
-        let pos = toolbar_pos(sel_screen_rect, self.toolbar_size, viewport);
+        let default_pos = vertical_toolbar_pos(sel_screen_rect, self.toolbar_size, viewport);
+        let base_pos = self.toolbar_custom_pos.unwrap_or(default_pos);
+        let clamped_pos = clamp_toolbar_pos(base_pos, self.toolbar_size, viewport);
+        if self.toolbar_custom_pos.is_some() {
+            self.toolbar_custom_pos = Some(clamped_pos);
+        }
+
+        let mut new_custom_pos = self.toolbar_custom_pos;
         let area = egui::Area::new(egui::Id::unique("flashshot_floating_toolbar"))
             .order(egui::Order::Foreground)
-            .fixed_pos(pos)
+            .fixed_pos(clamped_pos)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 28, 236))
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                    ))
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .fill(GLASS_BG)
+                    .stroke(egui::Stroke::new(1.0, GLASS_BORDER))
+                    .corner_radius(egui::CornerRadius::same(18))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 20,
+                        spread: 0,
+                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    })
+                    .inner_margin(egui::Margin::symmetric(6, 8))
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                for (tool, label) in [
-                                    (Tool::Select, s.tool_select),
-                                    (Tool::Arrow, s.tool_arrow),
-                                    (Tool::Rectangle, s.tool_rect),
-                                    (Tool::Ellipse, s.tool_ellipse),
-                                    (Tool::Text, s.tool_text),
-                                    (Tool::Pen, s.tool_pen),
-                                    (Tool::Highlighter, s.tool_highlighter),
-                                    (Tool::Step, s.tool_step),
-                                    (Tool::Pixelate, s.tool_pixelate),
-                                    (Tool::Blur, s.tool_blur),
-                                    (Tool::Censor, s.tool_censor),
-                                ] {
-                                    let selected = self.tool == tool;
-                                    if ui.selectable_label(selected, label).clicked() {
-                                        self.tool = tool;
-                                    }
-                                }
+                        ui.spacing_mut().item_spacing = egui::vec2(2.0, 3.0);
+                        ui.set_min_width(36.0);
+                        ui.vertical_centered(|ui| {
+                            // Draggable grip handle
+                            let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                                egui::vec2(CAPSULE_BTN_SIZE, 10.0),
+                                egui::Sense::drag(),
+                            );
+                            let grip_color = if grip_resp.hovered() || grip_resp.dragged() {
+                                ACCENT_CYAN
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 95)
+                            };
+                            let gy = grip_rect.center().y;
+                            let gx = grip_rect.center().x;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(gx - 9.0, gy - 2.0),
+                                    egui::pos2(gx + 9.0, gy - 2.0),
+                                ],
+                                egui::Stroke::new(1.4, grip_color),
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(gx - 9.0, gy + 2.0),
+                                    egui::pos2(gx + 9.0, gy + 2.0),
+                                ],
+                                egui::Stroke::new(1.4, grip_color),
+                            );
+                            if grip_resp.dragged() {
+                                let delta = grip_resp.drag_delta();
+                                let moved = new_custom_pos.unwrap_or(clamped_pos) + delta;
+                                new_custom_pos =
+                                    Some(clamp_toolbar_pos(moved, self.toolbar_size, viewport));
+                            }
+                            if grip_resp.hovered() || grip_resp.dragged() {
+                                ui.ctx().set_cursor_icon(if grip_resp.dragged() {
+                                    egui::CursorIcon::Grabbing
+                                } else {
+                                    egui::CursorIcon::Grab
+                                });
+                            }
+                            grip_resp.on_hover_text(s.drag_toolbar_tooltip);
 
-                                if self.tool == Tool::Text {
-                                    ui.separator();
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.text_input)
-                                            .desired_width(92.0)
-                                            .hint_text(s.text_hint),
+                            // Mini header: Cancel (x), Pin, ES/EN toggle
+                            if glass_icon_button(ui, VectorIcon::Close, false, true)
+                                .on_hover_text(format!("{} (Esc)", s.cancel_tooltip))
+                                .clicked()
+                            {
+                                self.cancel(ctx);
+                            }
+                            if glass_icon_button(ui, VectorIcon::Pin, self.pinned, true)
+                                .on_hover_text(s.pin_tooltip)
+                                .clicked()
+                            {
+                                self.pin_selection(ctx);
+                            }
+                            let (lang_rect, lang_resp) = ui.allocate_exact_size(
+                                egui::vec2(CAPSULE_BTN_SIZE, 20.0),
+                                egui::Sense::click(),
+                            );
+                            if lang_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    lang_rect,
+                                    6.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                );
+                            }
+                            ui.painter().text(
+                                lang_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                self.lang.code(),
+                                egui::FontId::monospace(9.5),
+                                if lang_resp.hovered() {
+                                    ACCENT_CYAN
+                                } else {
+                                    ICON_IDLE
+                                },
+                            );
+                            if lang_resp.on_hover_text(s.lang_tooltip).clicked() {
+                                self.lang = self.lang.toggle();
+                            }
+
+                            paint_glass_divider(ui, 26.0);
+
+                            // Core annotation tools with crisp vector icons
+                            for (tool, icon, label) in [
+                                (Tool::Select, VectorIcon::Select, s.tool_select),
+                                (Tool::Pen, VectorIcon::Pen, s.tool_pen),
+                                (Tool::Arrow, VectorIcon::Arrow, s.tool_arrow),
+                                (Tool::Rectangle, VectorIcon::Rect, s.tool_rect),
+                                (Tool::Ellipse, VectorIcon::Ellipse, s.tool_ellipse),
+                                (
+                                    Tool::Highlighter,
+                                    VectorIcon::Highlighter,
+                                    s.tool_highlighter,
+                                ),
+                                (Tool::Text, VectorIcon::Text, s.tool_text),
+                                (Tool::Blur, VectorIcon::Blur, s.tool_blur),
+                                (Tool::Pixelate, VectorIcon::Pixelate, s.tool_pixelate),
+                                (Tool::Censor, VectorIcon::Censor, s.tool_censor),
+                                (Tool::Step, VectorIcon::Step, s.tool_step),
+                            ] {
+                                let active = self.tool == tool;
+                                if glass_icon_button(ui, icon, active, true)
+                                    .on_hover_text(label)
+                                    .clicked()
+                                {
+                                    self.tool = tool;
+                                }
+                            }
+
+                            if glass_icon_button(ui, VectorIcon::Loupe, self.show_loupe, true)
+                                .on_hover_text(s.eyedropper_tooltip)
+                                .clicked()
+                            {
+                                self.show_loupe = !self.show_loupe;
+                            }
+
+                            paint_glass_divider(ui, 26.0);
+
+                            // Three visual thickness presets (S / M / L) as circles
+                            let size_row_tips = [
+                                s.thickness_small_tooltip,
+                                s.thickness_medium_tooltip,
+                                s.thickness_large_tooltip,
+                            ];
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                                let active_idx = nearest_thickness_preset(self.thickness);
+                                for (idx, (preset, radius)) in THICKNESS_PRESETS
+                                    .iter()
+                                    .zip([2.3_f32, 3.8, 5.2])
+                                    .enumerate()
+                                {
+                                    let is_active = idx == active_idx;
+                                    let (dot_rect, dot_resp) = ui.allocate_exact_size(
+                                        egui::vec2(13.0, 18.0),
+                                        egui::Sense::click(),
                                     );
+                                    let center = dot_rect.center();
+                                    let color = if is_active {
+                                        ACCENT_CYAN
+                                    } else if dot_resp.hovered() {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(210, 210, 220, 175)
+                                    };
+                                    if is_active {
+                                        ui.painter().circle_stroke(
+                                            center,
+                                            radius + 1.8,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgba_unmultiplied(
+                                                    56, 189, 248, 120,
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(center, radius, color);
+                                    if dot_resp.on_hover_text(size_row_tips[idx]).clicked() {
+                                        self.thickness = *preset;
+                                    }
                                 }
                             });
 
+                            // Compact multicolor ring color indicator
+                            let (color_rect, color_resp) = ui.allocate_exact_size(
+                                egui::vec2(CAPSULE_BTN_SIZE, CAPSULE_BTN_SIZE),
+                                egui::Sense::click(),
+                            );
+                            paint_color_ring(ui.painter(), color_rect.center(), self.active_color);
+                            if self.color_popover_open || color_resp.hovered() {
+                                ui.painter().circle_stroke(
+                                    color_rect.center(),
+                                    12.5,
+                                    egui::Stroke::new(1.0, ACCENT_CYAN),
+                                );
+                            }
+                            if color_resp.on_hover_text(s.color_picker_tooltip).clicked() {
+                                self.color_popover_open = !self.color_popover_open;
+                            }
+
+                            paint_glass_divider(ui, 26.0);
+
+                            // Compact footer: Undo, Redo, Copy (primary), Save, Copy Path
+                            let can_undo = !self.annotations.is_empty();
+                            if glass_icon_button(ui, VectorIcon::Undo, false, can_undo)
+                                .on_hover_text(s.undo_tooltip)
+                                .clicked()
+                            {
+                                self.undo();
+                            }
+                            let can_redo = !self.redo_stack.is_empty();
+                            if glass_icon_button(ui, VectorIcon::Redo, false, can_redo)
+                                .on_hover_text(s.redo_tooltip)
+                                .clicked()
+                            {
+                                self.redo();
+                            }
+                            if glass_icon_button(ui, VectorIcon::Copy, true, true)
+                                .on_hover_text(format!("{} ({})", s.copy, s.copy_tooltip))
+                                .clicked()
+                            {
+                                self.finish(ctx, false);
+                            }
+                            if glass_icon_button(ui, VectorIcon::Save, false, true)
+                                .on_hover_text(format!("{} ({})", s.save, s.save_tooltip))
+                                .clicked()
+                            {
+                                self.finish(ctx, true);
+                            }
+                            if glass_icon_button(ui, VectorIcon::CopyPath, false, true)
+                                .on_hover_text(s.copy_path_tooltip)
+                                .clicked()
+                            {
+                                self.finish_copy_path(ctx);
+                            }
+                        });
+                    });
+            });
+
+        self.toolbar_custom_pos = new_custom_pos;
+        let measured = area.response.rect.size();
+        if measured.x > 0.0 && measured.y > 0.0 {
+            self.toolbar_size = measured;
+        }
+
+        // Side popover for color swatches + RGBA picker
+        if self.color_popover_open {
+            let pop_size = egui::vec2(174.0, 58.0);
+            let pop_pos =
+                side_popover_pos(clamped_pos, self.toolbar_size, pop_size, viewport, 0.55);
+            egui::Area::new(egui::Id::unique("flashshot_color_popover"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pop_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(GLASS_BG)
+                        .stroke(egui::Stroke::new(1.0, GLASS_BORDER))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(8, 7))
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                                 for preset in COLOR_PRESETS {
                                     let swatch = egui::Color32::from_rgba_unmultiplied(
                                         preset[0], preset[1], preset[2], preset[3],
                                     );
                                     let is_active = self.active_color == preset;
                                     let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(16.0, 16.0),
+                                        egui::vec2(18.0, 18.0),
                                         egui::Sense::click(),
                                     );
-                                    ui.painter().circle_filled(rect.center(), 6.5, swatch);
+                                    ui.painter().circle_filled(rect.center(), 7.0, swatch);
                                     if is_active {
                                         ui.painter().circle_stroke(
                                             rect.center(),
-                                            8.0,
-                                            egui::Stroke::new(1.5, egui::Color32::WHITE),
+                                            8.5,
+                                            egui::Stroke::new(1.5, ACCENT_CYAN),
                                         );
                                     }
                                     if resp.clicked() {
@@ -1237,92 +1570,560 @@ impl Overlay {
                                 if ui.color_edit_button_srgba(&mut picker).changed() {
                                     self.active_color = picker.to_srgba_unmultiplied();
                                 }
-
-                                ui.separator();
-
-                                let size_tooltip = match self.tool {
-                                    Tool::Pixelate => s.size_tooltip_pixel,
-                                    Tool::Blur => s.size_tooltip_blur,
-                                    _ => s.size_tooltip_stroke,
-                                };
-                                ui.label(s.size_label).on_hover_text(size_tooltip);
-                                ui.add(
-                                    egui::Slider::new(
-                                        &mut self.thickness,
-                                        MIN_THICKNESS..=MAX_THICKNESS,
-                                    )
-                                    .step_by(1.0)
-                                    .show_value(true)
-                                    .trailing_fill(true),
-                                )
-                                .on_hover_text(size_tooltip);
-
-                                ui.separator();
-
-                                let can_undo = !self.annotations.is_empty();
-                                if ui
-                                    .add_enabled(can_undo, egui::Button::new(s.undo))
-                                    .on_hover_text(s.undo_tooltip)
-                                    .clicked()
-                                {
-                                    self.undo();
-                                }
-                                let can_redo = !self.redo_stack.is_empty();
-                                if ui
-                                    .add_enabled(can_redo, egui::Button::new(s.redo))
-                                    .on_hover_text(s.redo_tooltip)
-                                    .clicked()
-                                {
-                                    self.redo();
-                                }
-
-                                ui.separator();
-
-                                if ui
-                                    .button(self.lang.code())
-                                    .on_hover_text(s.lang_tooltip)
-                                    .clicked()
-                                {
-                                    self.lang = self.lang.toggle();
-                                }
-
-                                ui.separator();
-
-                                if ui.button(s.pin).on_hover_text(s.pin_tooltip).clicked() {
-                                    self.pin_selection(ctx);
-                                }
-                                if ui
-                                    .button(s.copy_path)
-                                    .on_hover_text(s.copy_path_tooltip)
-                                    .clicked()
-                                {
-                                    self.finish_copy_path(ctx);
-                                }
-                                if ui.button(s.copy).on_hover_text(s.copy_tooltip).clicked() {
-                                    self.finish(ctx, false);
-                                }
-                                if ui.button(s.save).on_hover_text(s.save_tooltip).clicked() {
-                                    self.finish(ctx, true);
-                                }
-                                if ui
-                                    .button(s.cancel)
-                                    .on_hover_text(s.cancel_tooltip)
-                                    .clicked()
-                                {
-                                    self.cancel(ctx);
-                                }
-
-                                if let Some(status) = &self.status {
-                                    ui.separator();
-                                    ui.colored_label(egui::Color32::LIGHT_RED, status);
-                                }
                             });
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.thickness,
+                                    MIN_THICKNESS..=MAX_THICKNESS,
+                                )
+                                .step_by(1.0)
+                                .show_value(true)
+                                .trailing_fill(true),
+                            );
                         });
-                    });
-            });
-        let measured = area.response.rect.size();
-        if measured.x > 0.0 && measured.y > 0.0 {
-            self.toolbar_size = measured;
+                });
+        }
+
+        // Side popover for inline text entry when Text tool is active
+        if self.tool == Tool::Text {
+            let pop_size = egui::vec2(150.0, 34.0);
+            let pop_pos =
+                side_popover_pos(clamped_pos, self.toolbar_size, pop_size, viewport, 0.35);
+            egui::Area::new(egui::Id::unique("flashshot_text_popover"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pop_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(GLASS_BG)
+                        .stroke(egui::Stroke::new(1.0, GLASS_BORDER))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(7, 5))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.text_input)
+                                    .desired_width(132.0)
+                                    .hint_text(s.text_hint),
+                            );
+                        });
+                });
+        }
+
+        // Compact floating status toast near bottom-center
+        if let Some(status) = &self.status {
+            egui::Area::new(egui::Id::unique("flashshot_status_toast"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -18.0))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(GLASS_BG)
+                        .stroke(egui::Stroke::new(1.0, GLASS_BORDER))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.colored_label(ACCENT_CYAN, status);
+                        });
+                });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VectorIcon {
+    Select,
+    Pen,
+    Arrow,
+    Rect,
+    Ellipse,
+    Highlighter,
+    Text,
+    Blur,
+    Pixelate,
+    Censor,
+    Step,
+    Loupe,
+    Pin,
+    Close,
+    Undo,
+    Redo,
+    Copy,
+    Save,
+    CopyPath,
+}
+
+fn nearest_thickness_preset(value: f32) -> usize {
+    THICKNESS_PRESETS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (*a - value)
+                .abs()
+                .partial_cmp(&(*b - value).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn clamp_toolbar_pos(
+    pos: egui::Pos2,
+    toolbar_size: egui::Vec2,
+    viewport: egui::Rect,
+) -> egui::Pos2 {
+    let max_x =
+        (viewport.right() - toolbar_size.x - EDGE_PADDING).max(viewport.left() + EDGE_PADDING);
+    let max_y =
+        (viewport.bottom() - toolbar_size.y - EDGE_PADDING).max(viewport.top() + EDGE_PADDING);
+    egui::pos2(
+        pos.x.clamp(viewport.left() + EDGE_PADDING, max_x),
+        pos.y.clamp(viewport.top() + EDGE_PADDING, max_y),
+    )
+}
+
+fn vertical_toolbar_pos(
+    sel_rect: Option<egui::Rect>,
+    toolbar_size: egui::Vec2,
+    viewport: egui::Rect,
+) -> egui::Pos2 {
+    let raw = match sel_rect {
+        Some(sel) => {
+            let right_x = sel.right() + TOOLBAR_MARGIN;
+            let x = if right_x + toolbar_size.x + EDGE_PADDING <= viewport.right() {
+                right_x
+            } else {
+                sel.left() - toolbar_size.x - TOOLBAR_MARGIN
+            };
+            let y = sel.center().y - toolbar_size.y * 0.5;
+            egui::pos2(x, y)
+        }
+        None => egui::pos2(
+            viewport.right() - toolbar_size.x - 16.0,
+            viewport.center().y - toolbar_size.y * 0.5,
+        ),
+    };
+    clamp_toolbar_pos(raw, toolbar_size, viewport)
+}
+
+fn side_popover_pos(
+    toolbar_pos: egui::Pos2,
+    toolbar_size: egui::Vec2,
+    popover_size: egui::Vec2,
+    viewport: egui::Rect,
+    anchor_y_fraction: f32,
+) -> egui::Pos2 {
+    let left_x = toolbar_pos.x - popover_size.x - TOOLBAR_MARGIN;
+    let x = if left_x >= viewport.left() + EDGE_PADDING {
+        left_x
+    } else {
+        toolbar_pos.x + toolbar_size.x + TOOLBAR_MARGIN
+    };
+    let y = toolbar_pos.y + toolbar_size.y * anchor_y_fraction - popover_size.y * 0.5;
+    clamp_toolbar_pos(egui::pos2(x, y), popover_size, viewport)
+}
+
+fn paint_glass_divider(ui: &mut egui::Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+        egui::Stroke::new(1.0, GLASS_DIVIDER),
+    );
+}
+
+fn paint_color_ring(painter: &egui::Painter, center: egui::Pos2, active: [u8; 4]) {
+    const SEGMENTS: usize = 20;
+    let outer_r = 9.2;
+    let ring_stroke = 2.6;
+    for i in 0..SEGMENTS {
+        let a0 = i as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+        let a1 = (i + 1) as f32 * std::f32::consts::TAU / SEGMENTS as f32;
+        let hue = i as f32 / SEGMENTS as f32;
+        let rgb = egui::ecolor::Hsva::new(hue, 0.85, 0.95, 1.0).to_srgb();
+        let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        let p0 = egui::pos2(center.x + a0.cos() * outer_r, center.y + a0.sin() * outer_r);
+        let p1 = egui::pos2(center.x + a1.cos() * outer_r, center.y + a1.sin() * outer_r);
+        painter.line_segment([p0, p1], egui::Stroke::new(ring_stroke, color));
+    }
+    let fill = egui::Color32::from_rgba_unmultiplied(active[0], active[1], active[2], active[3]);
+    painter.circle_filled(center, 5.4, fill);
+    painter.circle_stroke(
+        center,
+        5.4,
+        egui::Stroke::new(
+            0.8,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+        ),
+    );
+}
+
+fn glass_icon_button(
+    ui: &mut egui::Ui,
+    icon: VectorIcon,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(CAPSULE_BTN_SIZE, CAPSULE_BTN_SIZE), sense);
+    let painter = ui.painter();
+
+    if active {
+        painter.rect_filled(rect, 9.0, ACCENT_CYAN_SOFT);
+        painter.rect_stroke(
+            rect,
+            9.0,
+            egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 120),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    } else if enabled && resp.hovered() {
+        painter.rect_filled(
+            rect,
+            9.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+        );
+    }
+
+    let color = if !enabled {
+        ICON_MUTED
+    } else if active {
+        ACCENT_CYAN
+    } else if resp.hovered() {
+        egui::Color32::WHITE
+    } else {
+        ICON_IDLE
+    };
+    paint_vector_icon(painter, rect.center(), icon, color);
+    resp
+}
+
+fn paint_vector_icon(
+    painter: &egui::Painter,
+    c: egui::Pos2,
+    icon: VectorIcon,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(ICON_STROKE, color);
+    let thin = egui::Stroke::new(1.2, color);
+    match icon {
+        VectorIcon::Select => {
+            let pts = vec![
+                egui::pos2(c.x - 4.5, c.y - 6.0),
+                egui::pos2(c.x - 4.5, c.y + 5.5),
+                egui::pos2(c.x - 1.2, c.y + 2.6),
+                egui::pos2(c.x + 1.2, c.y + 6.4),
+                egui::pos2(c.x + 2.8, c.y + 5.5),
+                egui::pos2(c.x + 0.5, c.y + 1.7),
+                egui::pos2(c.x + 4.8, c.y + 1.5),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        VectorIcon::Pen => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y + 4.5),
+                    egui::pos2(c.x + 3.8, c.y - 4.8),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.2, c.y + 6.0),
+                    egui::pos2(c.x + 5.5, c.y - 2.2),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.5, c.y + 6.0),
+                    egui::pos2(c.x - 2.2, c.y + 6.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 2.8, c.y - 5.2),
+                    egui::pos2(c.x + 5.8, c.y - 2.4),
+                ],
+                stroke,
+            );
+        }
+        VectorIcon::Arrow => {
+            let p0 = egui::pos2(c.x - 5.5, c.y + 5.5);
+            let p1 = egui::pos2(c.x + 5.2, c.y - 5.2);
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, egui::pos2(c.x - 0.5, c.y - 5.2)], stroke);
+            painter.line_segment([p1, egui::pos2(c.x + 5.2, c.y + 0.5)], stroke);
+        }
+        VectorIcon::Rect => {
+            let r = egui::Rect::from_center_size(c, egui::vec2(12.5, 10.0));
+            painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Middle);
+        }
+        VectorIcon::Ellipse => {
+            painter.circle_stroke(c, 6.0, stroke);
+        }
+        VectorIcon::Highlighter => {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(c.x - 6.0, c.y + 3.2),
+                egui::pos2(c.x + 6.0, c.y + 6.2),
+            );
+            painter.rect_filled(bar, 1.0, color.linear_multiply(0.45));
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 3.5, c.y + 2.5),
+                    egui::pos2(c.x + 3.5, c.y - 5.5),
+                ],
+                egui::Stroke::new(3.0, color),
+            );
+        }
+        VectorIcon::Text => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.2, c.y - 5.2),
+                    egui::pos2(c.x + 5.2, c.y - 5.2),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 5.2), egui::pos2(c.x, c.y + 6.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.6, c.y + 6.0),
+                    egui::pos2(c.x + 2.6, c.y + 6.0),
+                ],
+                thin,
+            );
+        }
+        VectorIcon::Blur => {
+            painter.circle_stroke(c, 6.0, thin);
+            painter.circle_stroke(c, 3.3, thin);
+            painter.circle_filled(c, 1.4, color);
+        }
+        VectorIcon::Pixelate => {
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    if (row + col) % 2 == 0 {
+                        let cell = egui::Rect::from_center_size(
+                            egui::pos2(c.x + col as f32 * 4.2, c.y + row as f32 * 4.2),
+                            egui::vec2(3.1, 3.1),
+                        );
+                        painter.rect_filled(cell, 0.5, color);
+                    }
+                }
+            }
+        }
+        VectorIcon::Censor => {
+            let r = egui::Rect::from_center_size(c, egui::vec2(13.0, 9.0));
+            painter.rect_filled(r, 1.5, color.linear_multiply(0.8));
+            painter.line_segment(
+                [
+                    egui::pos2(r.left() + 1.5, r.bottom() - 1.5),
+                    egui::pos2(r.right() - 1.5, r.top() + 1.5),
+                ],
+                egui::Stroke::new(1.5, GLASS_BG),
+            );
+        }
+        VectorIcon::Step => {
+            painter.circle_stroke(c, 6.4, stroke);
+            painter.text(
+                c,
+                egui::Align2::CENTER_CENTER,
+                "1",
+                egui::FontId::monospace(8.5),
+                color,
+            );
+        }
+        VectorIcon::Loupe => {
+            let lens = egui::pos2(c.x - 1.5, c.y - 1.5);
+            painter.circle_stroke(lens, 4.4, stroke);
+            painter.line_segment(
+                [
+                    egui::pos2(lens.x + 3.2, lens.y + 3.2),
+                    egui::pos2(c.x + 5.8, c.y + 5.8),
+                ],
+                stroke,
+            );
+        }
+        VectorIcon::Pin => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 3.5, c.y - 5.2),
+                    egui::pos2(c.x + 3.5, c.y - 5.2),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.2, c.y - 5.2),
+                    egui::pos2(c.x - 3.8, c.y + 0.5),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 2.2, c.y - 5.2),
+                    egui::pos2(c.x + 3.8, c.y + 0.5),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 4.8, c.y + 0.5),
+                    egui::pos2(c.x + 4.8, c.y + 0.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y + 0.5), egui::pos2(c.x, c.y + 6.2)],
+                stroke,
+            );
+        }
+        VectorIcon::Close => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 4.2, c.y - 4.2),
+                    egui::pos2(c.x + 4.2, c.y + 4.2),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 4.2, c.y - 4.2),
+                    egui::pos2(c.x - 4.2, c.y + 4.2),
+                ],
+                stroke,
+            );
+        }
+        VectorIcon::Undo => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y - 1.5),
+                    egui::pos2(c.x + 2.5, c.y - 1.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y - 1.5),
+                    egui::pos2(c.x - 1.8, c.y - 4.6),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y - 1.5),
+                    egui::pos2(c.x - 1.8, c.y + 1.6),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 2.5, c.y - 1.5),
+                    egui::pos2(c.x + 5.0, c.y + 1.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 5.0, c.y + 1.0),
+                    egui::pos2(c.x + 2.5, c.y + 4.2),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 2.5, c.y + 4.2),
+                    egui::pos2(c.x - 2.0, c.y + 4.2),
+                ],
+                thin,
+            );
+        }
+        VectorIcon::Redo => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 5.0, c.y - 1.5),
+                    egui::pos2(c.x - 2.5, c.y - 1.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 5.0, c.y - 1.5),
+                    egui::pos2(c.x + 1.8, c.y - 4.6),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 5.0, c.y - 1.5),
+                    egui::pos2(c.x + 1.8, c.y + 1.6),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.5, c.y - 1.5),
+                    egui::pos2(c.x - 5.0, c.y + 1.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 5.0, c.y + 1.0),
+                    egui::pos2(c.x - 2.5, c.y + 4.2),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 2.5, c.y + 4.2),
+                    egui::pos2(c.x + 2.0, c.y + 4.2),
+                ],
+                thin,
+            );
+        }
+        VectorIcon::Copy => {
+            let back = egui::Rect::from_center_size(
+                egui::pos2(c.x - 1.6, c.y - 1.6),
+                egui::vec2(7.6, 8.8),
+            );
+            let front = egui::Rect::from_center_size(
+                egui::pos2(c.x + 1.8, c.y + 1.8),
+                egui::vec2(7.6, 8.8),
+            );
+            painter.rect_stroke(back, 1.5, thin, egui::StrokeKind::Middle);
+            painter.rect_filled(front, 1.5, GLASS_BG);
+            painter.rect_stroke(front, 1.5, stroke, egui::StrokeKind::Middle);
+        }
+        VectorIcon::Save => {
+            let box_r = egui::Rect::from_center_size(c, egui::vec2(11.5, 11.5));
+            painter.rect_stroke(box_r, 1.6, stroke, egui::StrokeKind::Middle);
+            let slot =
+                egui::Rect::from_center_size(egui::pos2(c.x, c.y - 2.8), egui::vec2(5.5, 3.2));
+            painter.rect_stroke(slot, 0.8, thin, egui::StrokeKind::Middle);
+            let label =
+                egui::Rect::from_center_size(egui::pos2(c.x, c.y + 3.0), egui::vec2(6.5, 3.5));
+            painter.rect_stroke(label, 0.8, thin, egui::StrokeKind::Middle);
+        }
+        VectorIcon::CopyPath => {
+            let left = egui::Rect::from_center_size(
+                egui::pos2(c.x - 2.5, c.y + 1.2),
+                egui::vec2(7.0, 4.4),
+            );
+            let right = egui::Rect::from_center_size(
+                egui::pos2(c.x + 2.5, c.y - 1.2),
+                egui::vec2(7.0, 4.4),
+            );
+            painter.rect_stroke(left, 2.2, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(right, 2.2, stroke, egui::StrokeKind::Middle);
         }
     }
 }
@@ -1683,7 +2484,7 @@ impl eframe::App for Overlay {
             painter.galley(badge_min + padding, galley, egui::Color32::WHITE);
         }
 
-        if response.hovered() {
+        if self.show_loupe && response.hovered() {
             if let (Some(pos), Some((px, py))) = (pointer_pos, self.hover_pixel) {
                 self.render_loupe(&painter, rect, pos, px, py);
             }
@@ -2906,5 +3707,91 @@ mod tests {
         assert_eq!(second, dir.join("flashshot-20261229-233101-1.png"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computes_virtual_overlay_viewport_for_dual_mixed_dpi_monitors() {
+        let single = vec![MonitorCapture {
+            info: MonitorInfo {
+                id: "primary".into(),
+                x: 0,
+                y: 0,
+                pixel_width: 2560,
+                pixel_height: 1600,
+                scale_factor: 1.5,
+            },
+            image: RgbaImage::new(2, 2),
+        }];
+        assert_eq!(
+            compute_overlay_viewport(&single),
+            OverlayViewport::Fullscreen
+        );
+
+        let dual = vec![
+            MonitorCapture {
+                info: MonitorInfo {
+                    id: "top".into(),
+                    x: 0,
+                    y: 0,
+                    pixel_width: 2560,
+                    pixel_height: 1600,
+                    scale_factor: 1.5,
+                },
+                image: RgbaImage::new(2, 2),
+            },
+            MonitorCapture {
+                info: MonitorInfo {
+                    id: "bottom".into(),
+                    x: -100,
+                    y: 1067,
+                    pixel_width: 3840,
+                    pixel_height: 1100,
+                    scale_factor: 2.0,
+                },
+                image: RgbaImage::new(2, 2),
+            },
+        ];
+        match compute_overlay_viewport(&dual) {
+            OverlayViewport::Virtual {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                assert!((x - (-100.0)).abs() < 0.01);
+                assert!((y - 0.0).abs() < 0.01);
+                assert!((width - 1920.0).abs() < 1.0);
+                assert!((height - 1617.0).abs() < 1.0);
+            }
+            OverlayViewport::Fullscreen => panic!("expected Virtual viewport for dual monitors"),
+        }
+    }
+
+    #[test]
+    fn respects_wgpu_backend_env_override() {
+        let custom = eframe::wgpu::Backends::GL;
+        assert_eq!(preferred_wgpu_backends(Some(custom)), custom);
+
+        let default_backends = preferred_wgpu_backends(None);
+        assert!(default_backends.contains(eframe::wgpu::Backends::GL));
+    }
+
+    #[test]
+    fn vertical_toolbar_clamps_and_flips_cleanly() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+        let size = egui::vec2(48.0, 520.0);
+
+        let clamped = clamp_toolbar_pos(egui::pos2(-50.0, 9999.0), size, viewport);
+        assert_eq!(clamped.x, EDGE_PADDING);
+        assert_eq!(clamped.y, 1080.0 - 520.0 - EDGE_PADDING);
+
+        let right_sel =
+            egui::Rect::from_min_max(egui::pos2(1600.0, 200.0), egui::pos2(1915.0, 700.0));
+        let flipped = vertical_toolbar_pos(Some(right_sel), size, viewport);
+        assert!(flipped.x + size.x <= right_sel.left());
+
+        assert_eq!(nearest_thickness_preset(1.5), 0);
+        assert_eq!(nearest_thickness_preset(5.0), 1);
+        assert_eq!(nearest_thickness_preset(12.0), 2);
     }
 }

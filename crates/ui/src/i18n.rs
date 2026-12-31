@@ -108,6 +108,12 @@ pub struct Strings {
     pub cli_capture_failed: &'static str,
     pub cli_clipboard_helper_failed: &'static str,
     pub cli_help_body: &'static str,
+    pub eyedropper_tooltip: &'static str,
+    pub color_picker_tooltip: &'static str,
+    pub drag_toolbar_tooltip: &'static str,
+    pub thickness_small_tooltip: &'static str,
+    pub thickness_medium_tooltip: &'static str,
+    pub thickness_large_tooltip: &'static str,
 }
 
 pub fn strings(lang: Lang) -> Strings {
@@ -191,6 +197,12 @@ SHORTCUTS:
     Ctrl+Z                   Undo last annotation
     Ctrl+Y, Ctrl+Shift+Z     Redo undone annotation
     Esc                      Cancel and exit",
+            eyedropper_tooltip: "Color loupe / copy #HEX (H / Shift+C)",
+            color_picker_tooltip: "Color palette & RGBA picker",
+            drag_toolbar_tooltip: "Drag toolbar",
+            thickness_small_tooltip: "Thin (S)",
+            thickness_medium_tooltip: "Medium (M)",
+            thickness_large_tooltip: "Thick (L)",
         },
         Lang::Es => Strings {
             tool_select: "Sel",
@@ -271,6 +283,12 @@ ATAJOS:
     Ctrl+Z                   Deshace la ultima anotacion
     Ctrl+Y, Ctrl+Shift+Z     Rehace la anotacion deshecha
     Esc                      Cancela y sale",
+            eyedropper_tooltip: "Lupa de color / copiar #HEX (H / Shift+C)",
+            color_picker_tooltip: "Paleta de color y selector RGBA",
+            drag_toolbar_tooltip: "Arrastrar barra",
+            thickness_small_tooltip: "Fino (S)",
+            thickness_medium_tooltip: "Medio (M)",
+            thickness_large_tooltip: "Grueso (L)",
         },
     }
 }
